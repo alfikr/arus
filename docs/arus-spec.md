@@ -187,7 +187,7 @@ source:
 - Operasi yang tidak didengar dibuang di source dan dihitung di metrik (`cdc_skipped_total{op}`), tidak diam-diam hilang.
 - Setiap record membawa metadata `arus.cdc`: `op` (`r|c|u|d`), posisi sumber (LSN), waktu commit, dan `before` bila tersedia.
 - `update` dinilai sebagai evaluasi baru atas record yang sama. Karena itu identitas evaluasi WAJIB memuat posisi sumber, agar `evaluation_id` hasil update tidak sama dengan hasil insert-nya (§5.5).
-- `delete` tidak dinilai model. Node `onnx_infer` punya `on_delete: ignore | retract`; `retract` menerbitkan Evaluation Result `status: RETRACTED` yang merujuk evaluasi terakhir record itu, supaya konsumen bisa menarik signal.
+- `delete` tidak dinilai model. Node `onnx_infer` punya `on_delete: ignore | retract`; `retract` menerbitkan Evaluation Result `status: RETRACTED` yang merujuk evaluasi terakhir record itu, supaya konsumen bisa menarik signal. Penerusan `delete` ke sink (hapus baris tujuan) diatur di §5.8.
 
 **Pengawasan replication slot.** Slot menahan WAL di database sumber selama pipeline tidak membacanya. Pipeline yang mati lama bisa memenuhi disk database pemakai, bertentangan dengan prinsip bahwa Arus tidak boleh mengganggu sistem pemakai.
 - Pengawasan WAJIB dijalankan **control plane, di luar job Flink**, karena saat masalahnya terjadi job justru sedang mati.
@@ -234,7 +234,7 @@ state_version: 3
 - sink signal dengan `delivery: at_least_once` yang bukan upsert per `evaluation_id` (§5.5);
 - `parallelism` pipeline di atas `parallelism.max` connector.
 
-Capability sink: `delivery: exactly_once | idempotent_upsert | at_least_once`, `upsert_key`, `schema_evolution: none | add_column`.
+Capability sink: `delivery: exactly_once | idempotent_upsert | at_least_once`, `upsert_key`, `operations: [upsert, delete]`, `schema_evolution: none | add_column`. Pemakaiannya untuk replikasi diatur di §5.8.
 
 **Arus SPI (Java).** Plugin mengimplementasikan satu kelas:
 
@@ -280,6 +280,69 @@ Capability sink: `delivery: exactly_once | idempotent_upsert | at_least_once`, `
 Spike fraud-onnx adalah bentuk awal test kit ini (`test-restore.sh`, `test-cdc.sh`, `test-snapshot.sh`).
 
 **Kepercayaan.** Plugin berjalan di JVM yang sama dengan job dan tidak bisa dikurung secara teknis di sana. Karena itu hanya admin deployment yang boleh memasang plugin, dan setiap pemasangan diaudit. Pemakai pipeline memilih dari plugin yang sudah terpasang.
+
+
+### 5.8 Pipeline tanpa inference
+Pipeline tidak wajib punya node inference atau node signal. Memindahkan data dari satu sistem ke sistem lain, dengan atau tanpa transform, adalah pemakaian utama Arus (§1.1), bukan kasus pinggiran.
+
+```yaml
+pipeline: replicate-orders@1          # dibuat dari templat "replikasi" di editor
+source:
+  type: cdc
+  connector: arus.cdc-postgres@1.2.0
+  tables: [public.orders, public.order_items]
+  operations: [snapshot, insert, update, delete]
+  snapshot: { mode: initial }
+sink:
+  type: jdbc
+  connector: arus.jdbc-mysql@1.0.0
+  table_mapping: { public.orders: shop.orders, public.order_items: shop.order_items }
+  upsert_key: primary_key             # default: primary key sumber
+  on_delete: delete                   # delete | soft_delete | ignore
+  soft_delete_column: null            # wajib diisi bila on_delete = soft_delete
+  schema_change: fail                 # fail | evolve | ignore
+```
+
+**Apa yang tidak berlaku.**
+- Pipeline tanpa node evaluasi tidak menghasilkan Evaluation Result. Kontrak signal (P3, §8), Route, dan release tidak terlibat. Record diteruskan apa adanya, ditambah metadata `arus.source` (§5.7) bila sink diminta menuliskannya sebagai kolom.
+- Penahanan record selama snapshot (Lampiran D.10) hanya untuk node stateful per subject. Pipeline replikasi tidak menahan apa pun.
+
+**Operasi sampai ke sink.**
+- `insert` dan `update` ditulis sebagai upsert atas `upsert_key`.
+- `delete` mengikuti `on_delete` sink:
+  - `delete` menghapus baris tujuan;
+  - `soft_delete` mengisi `soft_delete_column` dengan waktu commit sumber;
+  - `ignore` membiarkan baris tujuan.
+- Compiler WAJIB memperingatkan bila source tidak mendengar `delete` sementara sink memakai `on_delete: delete`, karena tujuan akan diam-diam berbeda dari sumber.
+- Untuk sink Kafka, `upsert_key` menjadi key pesan dan `delete` menjadi *tombstone*, supaya topik compacted mencerminkan isi tabel.
+
+**Urutan per baris.** Dua perubahan pada baris yang sama WAJIB ditulis sesuai urutan commit-nya.
+- Compiler WAJIB menyisipkan partisi per `upsert_key` sebelum sink yang berjalan paralel, atau setelah node yang mengubah partisi.
+- Source WAJIB menjamin urutan per key itu (`ordering` di §5.7). Ini aturan yang sama dengan urutan per subject di §5.4, dengan primary key sebagai kuncinya.
+
+**Snapshot.** Sink upsert tidak bergantung pada urutan baris snapshot. Flink CDC menormalkan perubahan selama chunk dibaca per primary key, sehingga setiap baris berakhir di nilai terbarunya.
+- Sink WAJIB berkapabilitas `idempotent_upsert` atau `exactly_once` (§5.7).
+- Sink *append* (mis. file atau Kafka tanpa key) BOLEH dipakai, tetapi editor WAJIB menyatakan bahwa baris snapshot tiba tidak berurutan waktu dan bisa bercampur dengan perubahan yang terjadi selama snapshot (temuan spike, Lampiran D.10).
+
+**Perubahan schema di sumber.** `schema_change` menentukan reaksi pipeline:
+- `fail` (bawaan): pipeline berhenti dengan status `SCHEMA_CHANGED`. Pemakai membuat versi pipeline baru, yang di-deploy lewat savepoint, sehingga posisi source tidak hilang.
+- `evolve`: perubahan yang aman diteruskan ke tujuan. Yang aman hanya kolom baru yang boleh kosong, dan hanya bila sink menyatakan `schema_evolution: add_column`. Hapus kolom, ganti nama, dan ganti tipe tetap memperlakukan pipeline seperti `fail`.
+- `ignore`: kolom baru dibuang, dan dihitung di metrik `schema_dropped_columns_total`.
+
+**Pemetaan tipe.** Schema port memakai tipe logis Arus, bukan tipe database.
+- Sink memeriksa tipe lewat `acceptsSchema` (§5.7). Pemetaan yang kehilangan informasi (mis. `numeric(38,10)` ke `double`, atau zona waktu yang terbuang) WAJIB ditolak compiler saat validasi.
+- Pemetaan lossy hanya boleh lewat node `schema_cast` eksplisit, supaya keputusan itu terlihat dan diaudit. Kesalahan tipe tidak boleh baru ditemukan saat job berjalan.
+
+**Pemantauan.** Metrik khusus replikasi, di luar metrik §13:
+- lag replikasi: waktu tulis di sink dikurangi `committed_at` sumber;
+- jumlah baris per operasi;
+- jumlah baris yang ditolak sink, beserta alasannya.
+
+Monitor connector (slot, §5.6) tetap berlaku.
+
+**Menambah evaluasi kemudian.** Pipeline replikasi bisa diubah menjadi pipeline dengan evaluasi: versi pipeline baru menyisipkan node (mis. `onnx_infer`) di antara source dan sink. `node_id` source dan sink tetap sama, sehingga posisi source dan state sink dipertahankan lewat savepoint (§5.1, §13).
+
+*Catatan non-normatif:* bila kebutuhan hanya replikasi dan tidak akan pernah lebih, Flink CDC pipeline YAML atau Debezium dengan JDBC sink lebih ringan karena tanpa control plane. Arus berguna bila aliran itu kelak perlu disaring, diperkaya, atau dinilai tanpa ganti alat.
 
 ---
 
@@ -608,3 +671,6 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - Classloader terpisah per plugin, atau cukup kewajiban *shading*?
     - Kapan plugin node transform dibuka, dan apakah memakai SPI yang sama?
     - Format penanda "snapshot selesai" di SPI (`snapshot.end_marker`), yang dibutuhkan Lampiran D.10 tetapi tidak disediakan Flink CDC.
+12. **Replikasi (§5.8):**
+    - Snapshot awal ke tujuan lewat upsert JDBC baris per baris bisa lambat untuk tabel besar. Perlukah mode muat massal (mis. `COPY`/`LOAD DATA`) khusus fase snapshot?
+    - Perlukah pemeriksaan konsistensi sumber–tujuan (jumlah baris atau checksum per rentang key) sebagai fitur bawaan?
