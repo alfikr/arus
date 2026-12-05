@@ -24,6 +24,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.apache.flink.api.common.functions.OpenContext;
+import org.apache.flink.api.common.state.ListState;
+import org.apache.flink.api.common.state.ListStateDescriptor;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.common.state.MapStateDescriptor;
 import org.apache.flink.api.common.state.ValueState;
 import org.apache.flink.api.common.state.ValueStateDescriptor;
@@ -69,11 +72,25 @@ public class OnnxScorer extends KeyedBroadcastProcessFunction<Long, Transaction,
     static final double SECS_CAP = 86_400.0;
 
     private final String releasesDir;
-    /** "score": snapshot rows are scored like inserts. "bootstrap": they only fill keyed state. */
+    /**
+     * "score": snapshot rows are scored like inserts. "bootstrap": snapshot rows (op=r) only fill
+     * keyed state. "eventtime": records are held per subject until the snapshot is over and the
+     * WAL has caught up, then released in event-time order; rows older than snapshotCutoffTs only
+     * fill state, newer rows are scored whatever their op.
+     */
     private final String snapshotMode;
+    private final long snapshotCutoffTs;
+    static final long RELEASE_CHECK_MS = 500;
+    /** No WAL progress for this long: release held rows anyway (source idle). */
+    static final long IDLE_RELEASE_MS = 2_000;
 
     private transient ValueState<Double> lastAmount;
     private transient ValueState<Long> lastTs;
+    private transient ListState<Transaction> held;     // eventtime mode: records waiting for release
+    private transient ValueState<Long> releaseTimer;
+    // Per subtask (eventtime mode). Not checkpointed: restore during a snapshot is not handled.
+    private transient boolean snapshotDone;
+    private transient long walProgressTs, lastProgressAt;
     private transient OrtEnvironment env;
     private transient ObjectMapper json;
     private transient ExecutorService loader;
@@ -88,12 +105,14 @@ public class OnnxScorer extends KeyedBroadcastProcessFunction<Long, Transaction,
     private transient String failedRaw;
     private transient String currentOp;      // CDC metadata of the record being processed
     private transient long currentArrival;
+    private transient long currentHeldMs;
 
-    public OnnxScorer(String releasesDir) { this(releasesDir, "score"); }
+    public OnnxScorer(String releasesDir) { this(releasesDir, "score", Long.MIN_VALUE); }
 
-    public OnnxScorer(String releasesDir, String snapshotMode) {
+    public OnnxScorer(String releasesDir, String snapshotMode, long snapshotCutoffTs) {
         this.releasesDir = releasesDir;
         this.snapshotMode = snapshotMode;
+        this.snapshotCutoffTs = snapshotCutoffTs;
     }
 
     static final class Release {
@@ -109,6 +128,11 @@ public class OnnxScorer extends KeyedBroadcastProcessFunction<Long, Transaction,
     public void open(OpenContext ctx) {
         lastAmount = getRuntimeContext().getState(new ValueStateDescriptor<>("lastAmount", Types.DOUBLE));
         lastTs = getRuntimeContext().getState(new ValueStateDescriptor<>("lastTs", Types.LONG));
+        held = getRuntimeContext().getListState(
+                new ListStateDescriptor<>("held", TypeInformation.of(Transaction.class)));
+        releaseTimer = getRuntimeContext().getState(new ValueStateDescriptor<>("releaseTimer", Types.LONG));
+        walProgressTs = Long.MIN_VALUE;
+        lastProgressAt = System.currentTimeMillis();
         env = OrtEnvironment.getEnvironment();
         json = new ObjectMapper();
         releases = new ConcurrentHashMap<>();
@@ -329,13 +353,72 @@ public class OnnxScorer extends KeyedBroadcastProcessFunction<Long, Transaction,
 
     @Override
     public void processElement(Transaction t, ReadOnlyContext ctx, Collector<String> out) throws Exception {
+        if (Transaction.OP_SNAPSHOT_END.equals(t.op)) {
+            snapshotDone = true;
+            System.out.printf("[snapshot] subtask=%d snapshot_end received (arrival=%d)%n", subtask(), t.arrival);
+            return;
+        }
+        if (!"eventtime".equals(snapshotMode)) {
+            evaluate(t, ctx, out, "bootstrap".equals(snapshotMode) && "r".equals(t.op));
+            return;
+        }
+        if (t.walProgressTs > walProgressTs) {
+            walProgressTs = t.walProgressTs;
+            lastProgressAt = System.currentTimeMillis();
+        }
+        t.heldAt = System.currentTimeMillis();
+        held.add(t);
+        release(ctx, out);
+    }
+
+    /**
+     * eventtime mode: once this subtask has seen snapshot_end, release this subject's held records
+     * in event-time order up to the WAL progress (every WAL insert with an earlier event time has
+     * then arrived, assuming commit order follows event time). Rows older than the cutoff only fill
+     * state. If the WAL makes no progress for IDLE_RELEASE_MS, everything is released.
+     */
+    private void release(ReadOnlyContext ctx, Collector<String> out) throws Exception {
+        List<Transaction> rows = new ArrayList<>();
+        held.get().forEach(rows::add);
+        if (rows.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        if (snapshotDone) {
+            rows.sort((a, b) -> Long.compare(a.ts, b.ts));
+            boolean idle = now - lastProgressAt > IDLE_RELEASE_MS;
+            int i = 0;
+            for (; i < rows.size(); i++) {
+                Transaction t = rows.get(i);
+                boolean history = t.ts < snapshotCutoffTs;
+                if (!history && !idle && t.ts > walProgressTs) break;
+                evaluate(t, ctx, out, history);
+            }
+            rows = rows.subList(i, rows.size());
+            held.update(rows);
+        }
+        if (!rows.isEmpty() && releaseTimer.value() == null) {
+            long at = now + RELEASE_CHECK_MS;
+            ctx.timerService().registerProcessingTimeTimer(at);
+            releaseTimer.update(at);
+        }
+    }
+
+    @Override
+    public void onTimer(long ts, OnTimerContext ctx, Collector<String> out) throws Exception {
+        releaseTimer.clear();
+        release(ctx, out);
+    }
+
+    /** Features (state always advances) then a signal, or a BOOTSTRAP record when stateOnly. */
+    private void evaluate(Transaction t, ReadOnlyContext ctx, Collector<String> out, boolean stateOnly)
+            throws Exception {
         currentOp = t.op;
         currentArrival = t.arrival;
-        Raw x = features(t);   // state always advances, even when not evaluated
-        if ("bootstrap".equals(snapshotMode) && "r".equals(t.op)) {
+        currentHeldMs = t.heldAt == 0 ? -1 : System.currentTimeMillis() - t.heldAt;
+        Raw x = features(t);
+        if (stateOnly) {
             ObjectNode r = envelope(t, "SKIPPED", "BOOTSTRAP", "-");
             r.putArray("signals").addObject().put("type", CONTRACT_SIGNAL).put("state", "NOT_EVALUATED")
-             .put("reason", "snapshot row: fills subject state only");
+             .put("reason", "history row: fills subject state only");
             provenance(r, x, null, null, null);
             out.collect(json.writeValueAsString(r));
             return;
@@ -433,7 +516,10 @@ public class OnnxScorer extends KeyedBroadcastProcessFunction<Long, Transaction,
         ObjectNode st = p.putObject("subject_state").put("history", x.cold() ? "cold" : "warm");
         if (x.cold()) st.putArray("imputed").add("prev_amount").add("secs_since_prev");
         if (x.outOfOrder()) st.put("out_of_order", true);
-        if (currentOp != null) p.putObject("source").put("op", currentOp).put("arrival", currentArrival);
+        if (currentOp != null) {
+            ObjectNode src = p.putObject("source").put("op", currentOp).put("arrival", currentArrival);
+            if (currentHeldMs >= 0) src.put("held_ms", currentHeldMs);
+        }
         return p;
     }
 

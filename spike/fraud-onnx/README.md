@@ -121,32 +121,45 @@ Ringkasnya:
 10. **Snapshot CDC tidak pernah urut waktu, bahkan bila PK-nya urut waktu.** Lihat uji snapshot di bawah. Akibatnya untuk desain:
     - Teori "D dieksekusi di tengah snapshot" tidak terjadi di Flink CDC: baris dari WAL baru keluar setelah snapshot selesai. Yang terjadi justru sebaliknya: baris baru yang PK-nya jatuh di chunk yang belum dibaca ikut terbaca **sebagai baris snapshot** (`op=r`).
     - Karena itu `op=r` tidak berarti "data lama". Mode bootstrap yang memilah berdasarkan `op` membuang signal untuk 57% transaksi live di uji ini.
-    - Pemilahan harus berdasarkan event time (atau waktu commit) terhadap waktu mulai snapshot, dan baris per subject harus diurutkan ulang menurut event time sebelum dinilai.
+    - Pemilahan harus berdasarkan event time terhadap waktu mulai snapshot, dan baris per subject harus diurutkan ulang menurut event time sebelum dinilai. Mode `eventtime` membuktikannya: riwayat belum lengkap 0, tidak berurutan 0, semua D dinilai, FPR D 0.010. Harganya latensi selama snapshot berlangsung.
 11. **Bug state ditemukan oleh uji ini:** record yang datang tidak berurutan tetap menimpa `lastAmount`, sehingga state berisi transaksi yang bukan terbaru. Sekarang state (jumlah dan waktu) hanya maju untuk record yang berurutan.
 
 ## Uji urutan snapshot (`test-snapshot.sh`)
 
-Baris 0..5999 ada sebelum job jalan (snapshot, chunk 250 baris → 24 chunk). Baris 6000..6999 ("D") di-insert ±100/dtk **selama** snapshot. Decoder dibatasi 300 baris/dtk supaya snapshot berlangsung ±20 dtk dan D jatuh di tengahnya. Tiga varian:
+Baris 0..5999 ada sebelum job jalan (snapshot, chunk 250 baris → 24 chunk). Baris 6000..6999 ("D") di-insert ±100/dtk **selama** snapshot, mulai setelah decoder melewati 1000 baris snapshot. Decoder dibatasi 300 baris/dtk supaya snapshot berlangsung ±20 dtk dan D jatuh di tengahnya. `VARIANTS="..."` menjalankan sebagian varian.
 
-| | PK urut waktu, nilai semua | PK acak, nilai semua | PK acak, bootstrap per `op` |
-|---|---|---|---|
-| D terbaca snapshot (`op=r`) / dari WAL (`op=c`) | 1000 / 0 | 586 / 414 | 574 / 426 |
-| Baris WAL pertama | – | tepat setelah baris snapshot terakhir | tepat setelah baris snapshot terakhir |
-| Baris snapshot dengan riwayat belum lengkap¹ | 3113 / 6000 (52%) | 5466 / 6000 (91%) | 5464 / 6000 (tidak dinilai) |
-| D dengan riwayat belum lengkap¹ | 823 / 1000 | 579 / 1000 | 567 / 1000 |
-| FPR baris snapshot | 0.007 | 0.009 | – |
-| FPR D | 0.025 | 0.019 | 0.007 (hanya 415 yang dinilai) |
-| D yang **tidak dinilai** | 0 | 0 | **574** |
-| Duplikat / hilang | 0 / 0 | 0 / 0 | 0 / 0 |
+| | PK urut waktu, nilai semua | PK acak, nilai semua | PK acak, bootstrap per `op` | **PK acak, bootstrap per event time** |
+|---|---|---|---|---|
+| D terbaca snapshot (`op=r`) / dari WAL (`op=c`) | 1000 / 0 | 587 / 413 | 564 / 436 | 536 / 464 |
+| Baris WAL pertama | – | tepat setelah baris snapshot terakhir | idem | idem |
+| Baris snapshot dengan riwayat belum lengkap¹ | 1554 / 6000 | 5479 / 6000 | (tidak dinilai) | **0** (tidak dinilai, hanya mengisi state) |
+| D dengan riwayat belum lengkap¹ | 845 / 1000 | 573 / 1000 | 552 / 1000 | **0 / 1000** |
+| D yang dinilai tidak berurutan (`out_of_order`) | 809 | 573 | 579 | **0** |
+| FPR D | 0.024 | 0.014 | 0.007 (hanya 425 dinilai) | **0.010** (setara assessment v2: 0.0086) |
+| D yang **tidak dinilai** | 0 | 0 | 574 | **0** |
+| D ditahan sebelum dinilai | – | – | – | p50 5,4 dtk, p95 19 dtk, maks 22,8 dtk |
+| Duplikat / hilang | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 
-¹ Ada transaksi lebih lama dari akun yang sama yang datang **setelahnya**.
+¹ Ada transaksi lebih lama dari akun yang sama yang diproses **setelahnya**.
 
 Yang terlihat:
-- **Di dalam satu chunk, urutan baris acak** (kelompok kecil terbalik, mis. 61, 60, …, 54, 69, 68, …), walau chunk dibaca berurutan. Ini bukan urutan PK. Dugaan: Flink CDC menormalkan perubahan selama chunk dibaca lewat map per PK, sehingga urutan keluarnya urutan map. Belum diverifikasi di kode Flink CDC.
+- **Di dalam satu chunk, urutan baris acak** (kelompok kecil terbalik, mis. 61, 60, …, 54, 69, 68, …), walau chunk dibaca berurutan. Ini bukan urutan PK. Dugaan: Flink CDC menormalkan perubahan selama chunk dibaca lewat map per PK, sehingga urutan keluarnya urutan map. Belum diverifikasi di kode Flink CDC. Jumlahnya juga berubah antar-run (3113 lalu 1554 baris pada varian PK urut).
 - **Chunk terakhir tidak berbatas atas.** Dengan PK urut waktu, semua 1000 baris D (PK > max saat snapshot mulai) terbaca oleh chunk terakhir sebagai `op=r`.
-- **Baris WAL tidak pernah diselipkan.** Di kedua varian PK acak, `op=c` pertama tepat satu langkah setelah `op=r` terakhir. Baris D di chunk yang sudah selesai menunggu sampai snapshot selesai.
-- FPR baris snapshot tetap rendah karena penjaga event time dan perbaikan state (temuan 11), tetapi D yang dinilai dengan riwayat acak naik ke 0.019–0.025.
-- Bootstrap per `op` menurunkan FPR D ke 0.007, tetapi 574 transaksi live tidak dinilai sama sekali. Jadi pemilahan per `op` salah.
+- **Baris WAL tidak pernah diselipkan.** `op=c` pertama selalu tepat satu langkah setelah `op=r` terakhir. Baris D di chunk yang sudah selesai menunggu sampai snapshot selesai.
+- Bootstrap per `op` menurunkan FPR D, tetapi 574 transaksi live tidak dinilai. Jadi pemilahan per `op` salah.
+
+**Bootstrap per event time** (`--snapshot-mode eventtime`) menyelesaikan masalah urutan:
+1. **Penanda snapshot selesai.** Decoder (parallelism 1) mengirim record kontrol `snapshot_end` saat baris WAL pertama datang, satu per subtask scorer. Record itu memakai akun sentinel (negatif) yang di-hash ke subtask tersebut. Channel keyed bersifat FIFO, sehingga tiap subtask menerima penanda setelah semua baris snapshot miliknya.
+2. **Ditahan per akun.** Selama snapshot, semua record ditahan di keyed `ListState`.
+3. **Dilepas berurutan.** Setelah penanda datang, record tiap akun diurutkan menurut event time, lalu dilepas sampai batas *progres WAL*: event time tertinggi insert WAL yang sudah dikirim decoder, dibawa in-band di setiap record. Dengan begitu, baris D yang terbaca snapshot tidak mendahului baris D lebih lama yang masih antre di WAL.
+4. **Pemilahan per event time, bukan per `op`.** Baris yang lebih lama dari cutoff (waktu mulai snapshot; di spike: `max(ts)` sebelum job jalan, karena jam datanya sintetis) hanya mengisi state. Baris yang lebih baru dinilai, apa pun `op`-nya.
+5. **Pelepasan saat idle.** Bila progres WAL berhenti selama 2 dtk, sisa record dilepas. Di run ini pelepasan idle tidak diperlukan, karena insert terakhir datang lewat WAL.
+
+Harga yang dibayar adalah **latensi**: D ditahan sampai snapshot selesai dan WAL menyusul (maks 22,8 dtk di sini, hampir selama snapshot). Batasannya:
+- penanda tidak pernah datang bila tidak ada insert setelah snapshot;
+- flag `snapshotDone` dan progres WAL belum di-checkpoint, sehingga restore di tengah snapshot belum ditangani;
+- progres WAL mengandaikan urutan commit mengikuti event time;
+- buffer tidak dibatasi.
 
 ## Uji checkpoint/restore (`test-restore.sh`)
 
@@ -193,7 +206,7 @@ Untuk menjalankannya perlu tiga dependensi tambahan: `flink-connector-base`, `fl
 - Release dibaca dari folder lokal, bukan object storage.
 - Restore diuji dari *retained checkpoint* di MiniCluster lokal (satu JVM), belum dari savepoint dengan perubahan job atau di cluster sungguhan. Perubahan parallelism saat restore belum diuji.
 - `test-cdc.sh` memakai snapshot satu chunk. Snapshot banyak chunk diuji di `test-snapshot.sh` (temuan 10), tetapi tanpa restore di tengah snapshot.
-- Penanda "snapshot selesai" belum ada. Flink CDC tidak mengirim penanda eksplisit ke stream data.
+- Penanda "snapshot selesai" di spike diturunkan dari baris WAL pertama. Flink CDC tidak mengirim penanda eksplisit, sehingga tabel tanpa insert baru setelah snapshot tidak pernah melepas record yang ditahan, kecuali lewat pelepasan idle (yang baru jalan setelah penanda datang).
 - Canary dan aturan pencocokan field belum diimplementasikan.
 - Hasil di-`print()`, bukan ke sink Kafka atau signal store.
 - Data sintetis, dan pola fraud-nya sengaja mudah dideteksi. Angka recall bukan klaim kualitas model.

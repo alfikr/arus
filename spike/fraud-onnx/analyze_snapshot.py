@@ -31,12 +31,14 @@ for path in sys.argv[2:]:
     name = path.rsplit("/", 1)[-1][:-4]
     print(f"\n==== {name}: {len(rows)} records, distinct seq={len({seq(r) for r in rows})}, "
           f"dup={len(rows) - len({seq(r) for r in rows})}")
-    rows.sort(key=lambda r: src(r)["arrival"])
+    # Processing order: an account lives on one subtask, whose lines are printed in the order it
+    # processed them, so file order per account = processing order (≠ arrival when records are held).
     by_acct = defaultdict(list)
     for r in rows:
         by_acct[r["subject"]["value"]].append(r)
+    rows.sort(key=lambda r: src(r)["arrival"])
 
-    # partial history: an older transaction of the same account arrives AFTER this one
+    # partial history: an older transaction of the same account is processed AFTER this one
     partial = set()
     for rs in by_acct.values():
         later_min = float("inf")
@@ -76,3 +78,8 @@ for path in sys.argv[2:]:
            and not (r["_truth"]["injected"] == "small_then_large" and sstate(r).get("history") == "cold")]
     if pos:
         print(f"  D recall on detectable steps: {sum(map(act, pos)) / len(pos):.2f} (n={len(pos)})")
+    held = sorted(src(r)["held_ms"] for r in live if "held_ms" in src(r))
+    if held:
+        q = lambda f: held[min(len(held) - 1, int(f * len(held)))]
+        print(f"  D held before scoring (ms): p50={q(0.5)} p95={q(0.95)} max={held[-1]}  "
+              f"(n={len(held)}; held until snapshot end + WAL catch-up)")

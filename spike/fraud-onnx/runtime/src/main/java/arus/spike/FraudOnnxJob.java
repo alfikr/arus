@@ -34,7 +34,8 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
  *       [--checkpoints DIR] [--checkpoint-interval-ms 2000] [--restore CHECKPOINT_DIR]
  *       [--pg-host localhost] [--pg-port 55499] [--pg-db arus] [--pg-user arus]
  *       [--pg-password arus] [--pg-slot arus_spike]
- *       [--cdc-split-size 8096] [--cdc-throttle 0] [--snapshot-mode score|bootstrap]
+ *       [--cdc-split-size 8096] [--cdc-throttle 0] [--snapshot-mode score|bootstrap|eventtime]
+ *       [--snapshot-cutoff-ts EPOCH_MS]  (eventtime: rows older than this only fill state)
  */
 public class FraudOnnxJob {
     public static void main(String[] args) throws Exception {
@@ -57,6 +58,7 @@ public class FraudOnnxJob {
         }
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment(conf);
         env.setParallelism(parallelism);
+        env.setMaxParallelism(128);   // fixed: the CDC decoder computes sentinel keys per subtask
         if (p.has("checkpoints")) {
             env.enableCheckpointing(p.getLong("checkpoint-interval-ms", 2000), CheckpointingMode.EXACTLY_ONCE);
             env.getCheckpointConfig().setExternalizedCheckpointRetention(
@@ -95,7 +97,7 @@ public class FraudOnnxJob {
                 yield env.fromSource(cdc, WatermarkStrategy.noWatermarks(), "cdc-transactions")
                         .setParallelism(1)   // one WAL reader: commit order = per-account order
                         .uid("src-cdc")
-                        .flatMap(new CdcToTransaction(p.getDouble("cdc-throttle", 0)))
+                        .flatMap(new CdcToTransaction(p.getDouble("cdc-throttle", 0), parallelism, 128))
                         .setParallelism(1)
                         .uid("cdc-decode")
                         .name("cdc-decode");
@@ -121,7 +123,8 @@ public class FraudOnnxJob {
         transactions
                 .keyBy(Transaction::getAccountId)
                 .connect(routes)
-                .process(new OnnxScorer(releases, p.get("snapshot-mode", "score")))
+                .process(new OnnxScorer(releases, p.get("snapshot-mode", "score"),
+                        p.getLong("snapshot-cutoff-ts", Long.MIN_VALUE)))
                 .uid("onnx-infer")       // node_id = operator UID (spec §5.1): keeps state across restore
                 .name("onnx-infer")
                 .print()

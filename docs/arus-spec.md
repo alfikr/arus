@@ -591,10 +591,18 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - *Bootstrap per `op`* (baris `op=r` hanya mengisi state): **gugur**. `op=r` tidak berarti data lama, sehingga 574 dari 1000 transaksi live tidak dinilai.
     - *Hybrid* (D dinilai dengan tanda `history = partial`, lalu dinilai ulang): masih mungkin, tetapi tidak menyelesaikan urutan acak di dalam snapshot itu sendiri.
 
-    Usulan yang perlu diuji: **bootstrap berdasarkan event time.** Selama snapshot, record ditahan per subject di keyed state. Saat snapshot selesai, record tiap subject diurutkan menurut event time: yang lebih lama dari waktu mulai snapshot hanya mengisi state, sedangkan yang lebih baru dinilai berurutan. Hal yang masih terbuka:
-    - penanda "snapshot selesai" yang sampai ke semua subtask, karena Flink CDC tidak mengirimkannya ke stream;
-    - batas memori untuk record yang ditahan pada tabel besar;
-    - kolom event time harus dideklarasikan di source.
+    **Bootstrap berdasarkan event time: terbukti di spike** (`--snapshot-mode eventtime`, varian ke-4 `test-snapshot.sh`).
+    - Mekanismenya: record ditahan per subject di keyed state sampai penanda "snapshot selesai" datang, lalu diurutkan menurut event time. Record dilepas hanya sampai event time tertinggi yang sudah datang dari WAL. Baris yang lebih lama dari waktu mulai snapshot hanya mengisi state; yang lebih baru dinilai, apa pun `op`-nya.
+    - Hasil: riwayat belum lengkap 0, record tidak berurutan 0, semua 1000 D dinilai, dan FPR D 0.010, setara assessment. Bandingkan dengan 0.014–0.024 saat snapshot dinilai apa adanya.
+    - Harganya latensi: D ditahan sampai snapshot selesai dan WAL menyusul (p50 5,4 dtk, maks 22,8 dtk untuk snapshot ±20 dtk).
+    - Penanda di spike dikirim decoder saat baris WAL pertama datang, sebagai record kontrol ber-key sentinel ke tiap subtask. Channel keyed yang FIFO menjamin penanda datang setelah semua baris snapshot milik subtask itu.
+
+    Sebelum masuk normatif (§5.4/§5.6), masih perlu diputuskan:
+    - **Penanda yang andal.** Penanda dari baris WAL pertama tidak pernah datang pada tabel tanpa insert baru. Plugin connector perlu capability `snapshot.end_marker` (§5.7), mis. lewat heartbeat atau watermark dari source.
+    - **Restore di tengah snapshot.** Status penanda dan progres WAL harus ikut di-checkpoint.
+    - **Batas memori.** Buffer per subject pada tabel besar perlu batas, beserta perilakunya saat batas tercapai.
+    - **Asumsi urutan.** Progres WAL mengandaikan urutan commit mengikuti event time. Bila tidak, perlu *allowed lateness*.
+    - **Konfigurasi.** Kolom event time wajib dideklarasikan di source. Mode ini sebaiknya dipilih per node `onnx_infer` (mis. `snapshot: score | eventtime`), bukan per source.
 11. **Plugin connector (§5.7):**
     - Perlukah connector Flink SQL yang sudah ada (via Table API) bisa dibungkus tanpa menulis kode, cukup descriptor + JAR aslinya? Bentrok dependensi membuat ini berisiko.
     - Classloader terpisah per plugin, atau cukup kewajiban *shading*?

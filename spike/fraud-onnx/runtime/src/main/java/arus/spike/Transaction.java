@@ -11,6 +11,13 @@ public class Transaction {
     /** CDC only: Debezium op ("r" snapshot read, "c" insert) and arrival index at the decoder. */
     public String op;
     public long arrival;
+    /** CDC only: highest event time of any WAL insert emitted so far (in-band progress). */
+    public long walProgressTs = Long.MIN_VALUE;
+    /** Wall clock when the scorer started holding this record (0 = never held). */
+    public long heldAt;
+
+    /** Control record, not a transaction: the snapshot is over (one per scorer subtask). */
+    public static final String OP_SNAPSHOT_END = "snapshot_end";
 
     public Transaction() {}
 
