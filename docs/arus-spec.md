@@ -1,0 +1,602 @@
+# Arus: Stream Engine dengan ML Lifecycle & Universal Signals
+## Architecture Specification — Draft v0.1
+
+| | |
+|---|---|
+| Status | **DRAFT v0.1**: konsep dirumuskan ulang dari GDE v1 ([archive/gde-spec-v1.md](archive/gde-spec-v1.md)) |
+| Tanggal | 2026-12-05 |
+| Teknologi dikunci | Flink (data plane), ONNX Runtime (inference), sklearn (training) |
+| Pemakai pertama | Platform presensi (attendance); dirancang untuk banyak proyek |
+| Normatif | §1–§13. Lampiran bersifat non-normatif kecuali disebut lain. |
+
+Kata **WAJIB**, **TIDAK BOLEH**, **SEBAIKNYA**, dan **BOLEH** dipakai dalam arti normatif (setara MUST, MUST NOT, SHOULD, MAY).
+
+---
+
+## 1. Tujuan dan batas
+
+### 1.1 Apa itu Arus
+Arus adalah **engine stream ETL berbasis Flink** (sekelas NiFi / Debezium) dengan **siklus hidup ML bawaan**:
+
+- Pipeline didefinisikan sebagai DAG visual: source → transform → inference → sink.
+- Model dilatih, dinilai, dan dirilis di dalam produk, lalu dijalankan di stream sebagai **ONNX**.
+- Node inference menerbitkan **universal signals**: skor, state, evidence, explanation, provenance.
+- Pipeline mereferensikan model lewat **Route**, sehingga model bisa diganti tanpa mengubah atau me-redeploy pipeline.
+
+### 1.2 Prinsip
+| # | Prinsip | Konsekuensi normatif |
+|---|---|---|
+| P1 | **Domain agnostic** | Engine TIDAK BOLEH memuat konsep bisnis (HR, finance, tenant, dsb.). Makna domain berada di definisi pipeline, dataset, dan model. |
+| P2 | **Pipeline ≠ model** | Pipeline hanya mengenal nama Route. Release model berganti tanpa redeploy pipeline (§7). |
+| P3 | **Signal standardized** | Semua output evaluasi WAJIB memakai Universal Signal Contract (§8). |
+| P4 | **Evidence & provenance** | Setiap signal WAJIB dapat ditelusuri sampai ke dataset version, assessment, release, dan route revision. |
+| P5 | **Immutable artifacts** | Dataset version, release, dan revisi route immutable setelah dipublikasikan; perubahan = versi/revisi baru. |
+| P6 | **Action independent** | Engine menerbitkan signal; tidak menentukan tindakan bisnis. Pipeline BOLEH merutekan record ke sink berbeda berdasarkan signal (itu ETL), tetapi makna tindakannya milik konsumen. |
+| P7 | **ONNX-only inference** | Satu-satunya runtime model adalah ONNX Runtime. Format yang mengeksekusi kode saat dimuat (pickle/joblib) TIDAK BOLEH dimuat di data plane. |
+
+### 1.3 Non-goals
+- **Multi-tenancy di dalam engine.** Satu deployment Arus = satu ruang kerja. Kebutuhan per-tenant milik pemakai diselesaikan lewat data (field biasa + aturan Route, §7.4) atau deployment terpisah.
+- Workflow review / case management.
+- Serving model di luar ONNX, atau inference sinkron request/response sebagai jalur utama (lihat pertanyaan terbuka).
+- Rules engine bisnis. Aturan sederhana adalah node Transform; signal berbasis aturan hanya dari node signal bawaan (§5.3).
+
+---
+
+## 2. Glosarium
+
+| Istilah | Definisi |
+|---|---|
+| **Pipeline** | DAG node (source, transform, inference, signal, router, sink) yang dikompilasi menjadi satu job Flink. Berversi. |
+| **Node** | Unit di DAG dengan tipe, konfigurasi, port input/output, dan schema record. |
+| **Record** | Satu unit data yang mengalir; WAJIB punya `record_id` setelah node source. |
+| **Subject key** | Field yang mengidentifikasi hal yang dinilai (mis. `customer_id`); dipakai untuk partisi, fitur jendela waktu, dan canary. |
+| **Dataset** | Kumpulan data berlabel/tidak berlabel untuk training; punya banyak **Dataset Version** immutable. |
+| **Preparation** | Langkah berversi: validasi, feature mapping, preprocessing, split. |
+| **Training Run** | Eksekusi training satu/lebih kandidat algoritma atas satu dataset version + preparation. |
+| **Assessment** | Penilaian kandidat model terhadap split uji; menghasilkan laporan metrik dan rekomendasi threshold. (Bukan "evaluation" agar tidak rancu dengan evaluasi runtime.) |
+| **Model Release** | Artefak ONNX immutable + kontrak I/O + kalibrasi + baseline evidence + laporan assessment + lineage. |
+| **Route** | Nama stabil yang menunjuk ke release (dengan strategi & aturan). Setiap perubahan = **Route Revision**. |
+| **Signal Type** | Jenis signal dengan arti universal (mis. `ANOMALY`). |
+| **Signal** | Hasil satu signal type untuk satu record pada satu node evaluasi. |
+| **Evaluation** | Satu kejadian node inference/signal menilai satu record → `evaluation_id`. |
+| **Plugin connector** | Paket JAR + descriptor yang menyediakan satu jenis source atau sink, dengan capability yang diperiksa compiler (§5.7). |
+| **Feedback** | Label kebenaran lapangan yang masuk lewat source feedback, di-join ke evaluasi untuk dataset berikutnya. |
+
+---
+
+## 3. Arsitektur
+
+```
+┌──────────────────────────────── CONTROL PLANE (arus-studio) ─────────────────────────────────┐
+│  Pipeline Editor (DAG visual) ── Pipeline Registry ── Compiler ── Job Manager (deploy/savepoint)│
+│  Dataset Registry ── Preparation ── Training Orchestrator ── Assessment ── Release Registry     │
+│  Route Registry (revisi, strategi, gerbang kompatibilitas)                                     │
+│  Signal Type Registry ── Explanation Catalog ── Audit Log                                      │
+└──────────────┬───────────────────────────────────────┬───────────────────────────┬────────────┘
+               │ job graph                             │ training job              │ route/release events
+               ▼                                       ▼                           ▼
+┌──── DATA PLANE (arus-runtime, Flink) ────┐   ┌── arus-trainer (Python) ──┐   (broadcast ke runtime)
+│ Source → Transform* → Inference[route]   │   │ sklearn → kalibrasi →     │
+│        → Signal nodes → Router → Sink    │   │ skl2onnx → uji kesetaraan │
+└──────────────┬───────────────────────────┘   └────────────┬──────────────┘
+               ▼                                            ▼
+        Sinks: stream, signal store,                 Object storage: artefak ONNX,
+        dataset (Parquet/Iceberg)  ───────────────▶  dataset versions, laporan
+```
+
+| Komponen | Tanggung jawab |
+|---|---|
+| Pipeline Editor | Menyusun DAG, validasi schema antar-port, pratinjau sampel data. |
+| Compiler | DAG → job Flink (DataStream/Table API). Deterministik: definisi sama → job graph sama (UID operator stabil untuk savepoint). |
+| Job Manager | Deploy, stop-with-savepoint, upgrade, rollback, status job. |
+| Dataset Registry | Dataset, version, schema, lineage (dari sink mana / pipeline mana). |
+| Training Orchestrator | Antrean training run ke arus-trainer; menyimpan hasil & artefak. |
+| Assessment | Metrik per kandidat, perbandingan dengan release aktif, rekomendasi threshold. |
+| Release Registry | Release, lifecycle (§6.4), validasi artefak. |
+| Route Registry | Revisi route, strategi, gerbang kompatibilitas (§7.3), penerbitan event perubahan. |
+| arus-runtime | Menjalankan job; memuat artefak ONNX; menerapkan route secara hot. |
+| arus-trainer | Worker Python stateless; training, kalibrasi, ekspor ONNX, uji kesetaraan. |
+
+---
+
+## 4. Signal type
+
+### 4.1 Atribut
+| Atribut | Isi |
+|---|---|
+| `code` | Kode stabil huruf besar. Core: tanpa namespace. Ekstensi: `<namespace>.<NAME>`. |
+| `description` | Arti universal. |
+| `value_kind` | `probability` (0–1 terkalibrasi), `score` (0–1 tidak terkalibrasi), `boolean`. |
+| `status` | `active`, `deprecated`, `retired`. Kode tidak pernah dipakai ulang. |
+
+### 4.2 Core signal set
+| Kode | Arti universal | Sumber |
+|---|---|---|
+| `ANOMALY` | Menyimpang dari pola normal pembanding. | Inference (unsupervised) |
+| `SUSPECT` | Menyerupai pola yang sebelumnya diberi label negatif. | Inference (supervised, butuh feedback) |
+| `INVALID` | Melanggar schema atau aturan validitas yang didefinisikan. | Node `validate` (§5.3) |
+| `INCOMPLETE` | Field/fitur wajib tidak ada. | Node `validate` / node inference (fitur hilang) |
+| `DUPLICATE` | Pengulangan record lain dalam jendela waktu. | Node `dedup` |
+| `LATE_DATA` | Datang melampaui batas keterlambatan dari waktu kejadian. | Node `late_data` (watermark) |
+
+### 4.3 Signal state & summary
+- State: `ACTIVE | UNCERTAIN | INACTIVE | NOT_EVALUATED`.
+- Summary per evaluasi gabungan (§5.4): `CLEAR` (semua INACTIVE), `SIGNALED` (≥1 ACTIVE), `UNCERTAIN` (tak ada ACTIVE, ≥1 UNCERTAIN), `UNSCORED` (gagal / tidak ada yang bisa dinilai).
+
+---
+
+## 5. Pipeline
+
+### 5.1 Model
+- Pipeline = DAG berversi `pipeline_id@version`. Versi baru = definisi baru; deploy versi baru = upgrade job Flink lewat savepoint.
+- Setiap port punya schema record. Compiler WAJIB menolak DAG dengan schema tidak cocok antar-port.
+- Setiap node punya `node_id` stabil yang menjadi UID operator Flink; mengganti `node_id` = state node itu hilang saat upgrade (editor WAJIB memperingatkan).
+
+### 5.2 Katalog node
+| Kategori | Node v0.1 |
+|---|---|
+| **Source** | `kafka`, `cdc` (Flink CDC: PostgreSQL, MySQL, …), `file` (S3/MinIO, lokal; CSV/JSON/Parquet), `http_ingest`, `feedback` |
+| **Transform** | `map` (ekspresi/proyeksi), `filter`, `flatten`, `join` (stream–stream berjendela, stream–tabel/lookup), `enrich` (lookup ke DB/cache), `window_aggregate` (tumbling/sliding/session, per subject key), `schema_cast`, `union`, `split` |
+| **Signal bawaan** | `validate`, `dedup`, `late_data` (§5.3) |
+| **Inference** | `onnx_infer` (§5.4) |
+| **Combine** | `signal_merge` (§5.4) |
+| **Router** | `route_by` (kondisi atas field/signal → port output berbeda) |
+| **Sink** | `kafka`, `jdbc` (upsert), `file`/`iceberg`, `signal_store`, `dataset` (menulis ke Dataset sebagai kandidat version) |
+
+Source dan sink adalah plugin connector (§5.7), termasuk yang bawaan. Node jenis lain ditambahkan sebagai plugin dengan pola yang sama: descriptor (config schema, port, schema I/O), implementasi operator Flink, dan validator konfigurasi (Lampiran D.11).
+
+### 5.3 Node signal bawaan
+Node ini menghasilkan signal tanpa model, memakai kemampuan bawaan Flink:
+
+| Node | Signal | Mekanisme |
+|---|---|---|
+| `validate` | `INVALID`, `INCOMPLETE` | Validasi schema & aturan deklaratif (wajib ada, rentang, pola, konsistensi antar-field). |
+| `dedup` | `DUPLICATE` | State per kunci dedup dengan TTL jendela. |
+| `late_data` | `LATE_DATA` | Watermark + side output; record terlambat tetap diteruskan dengan signal. |
+
+Node signal bawaan BOLEH dikonfigurasi untuk meneruskan record (dengan signal terlampir) atau mengalihkannya ke port lain.
+
+### 5.4 Node inference & penggabungan
+`onnx_infer`:
+- Konfigurasi: `route` (nama Route), `subject_key`, `feature_mapping` (field record → input kontrak release), `on_missing` (`not_evaluated` | `impute_declared`).
+- Per record: resolusi route **sekali** → pilih release → bentuk tensor → ONNX Runtime → kalibrasi (bila belum di dalam graph) → threshold → signal + evidence + provenance.
+- Gagal/timeout → signal `NOT_EVALUATED`, record tetap diteruskan (degradasi, §13).
+- Fitur stateful (mis. selisih dengan transaksi sebelumnya per subject) mengandaikan urutan event per subject. Source WAJIB dipartisi per `subject_key` (mis. key topik Kafka), atau node WAJIB menangani record yang datang tidak berurutan: event time state tidak boleh mundur, dan record itu ditandai di provenance. Spike fraud-onnx: source yang dibaca paralel tanpa partisi per akun membuat separuh record punya jeda waktu negatif atau berjam-jam.
+- Output record = record asli + lampiran `arus.evaluation` (kontrak §8), atau hanya signal ke port terpisah (konfigurasi).
+
+`signal_merge`: menggabungkan signal dari beberapa node atas `record_id` yang sama menjadi satu Evaluation Result dengan summary. Strategi per signal type: `max` (bawaan), `weighted_mean`, `priority`, `any_active`/`all_active` (boolean). Registry WAJIB menolak penggabungan `probability` dengan `score` tanpa kalibrasi.
+
+### 5.5 Identitas & semantik pengiriman
+- `record_id`: diambil dari field yang dikonfigurasi di source, atau dibangkitkan deterministik dari (source, partisi, offset).
+- `evaluation_id` = hash deterministik (`pipeline@version`, `node_id`, `record_id`, `release_id`) → replay/retry tidak menggandakan evaluasi.
+- Exactly-once end-to-end SEBAIKNYA dipakai (checkpoint Flink + sink transaksional/idempoten). Sink yang tidak mendukung WAJIB idempoten atas `evaluation_id`/`record_id`.
+- Setelah restore, record sejak checkpoint terakhir diproses ulang, dan route yang terbit saat job mati bisa sudah berlaku. Akibatnya, hasil ulang bisa berbeda state (mis. ambang baru) walau `evaluation_id` sama. Sink at-least-once WAJIB *upsert* per `evaluation_id` (tulisan terakhir menang), bukan append. (Spike: 94 record diproses ulang, skor identik, 2 berbeda state karena rev 5.)
+
+### 5.6 Source `cdc`
+Mengikuti model Debezium: operasi yang didengar dipilih di konfigurasi source.
+
+```yaml
+source:
+  type: cdc
+  connector: arus.cdc-postgres@1.2.0   # plugin connector (§5.7), dibangun di atas Flink CDC
+  tables: [public.transactions]
+  operations: [snapshot, insert, update]   # pilihan: snapshot, insert, update, delete (setara skipped.operations Debezium)
+  snapshot: { mode: initial }    # initial | never  (urutan saat snapshot: Lampiran D.10)
+  slot: { name: arus_trx, warn_lag_mb: 512, critical_lag_mb: 4096, warn_inactive_min: 15 }
+```
+- Operasi yang tidak didengar dibuang di source dan dihitung di metrik (`cdc_skipped_total{op}`), tidak diam-diam hilang.
+- Setiap record membawa metadata `arus.cdc`: `op` (`r|c|u|d`), posisi sumber (LSN), waktu commit, dan `before` bila tersedia.
+- `update` dinilai sebagai evaluasi baru atas record yang sama. Karena itu identitas evaluasi WAJIB memuat posisi sumber, agar `evaluation_id` hasil update tidak sama dengan hasil insert-nya (§5.5).
+- `delete` tidak dinilai model. Node `onnx_infer` punya `on_delete: ignore | retract`; `retract` menerbitkan Evaluation Result `status: RETRACTED` yang merujuk evaluasi terakhir record itu, supaya konsumen bisa menarik signal.
+
+**Pengawasan replication slot.** Slot menahan WAL di database sumber selama pipeline tidak membacanya. Pipeline yang mati lama bisa memenuhi disk database pemakai, bertentangan dengan prinsip bahwa Arus tidak boleh mengganggu sistem pemakai.
+- Pengawasan WAJIB dijalankan **control plane, di luar job Flink**, karena saat masalahnya terjadi job justru sedang mati.
+- Metrik per slot: lag (`pg_current_wal_lsn() - confirmed_flush_lsn`, byte), status `active`, lama tidak aktif, dan `wal_status` (PG ≥ 13).
+- Ambang `warn`/`critical` per source (contoh di atas) menerbitkan event `arus.source.slot_lagging` dan tampil di UI pipeline. Pengawasan ini dideklarasikan plugin sebagai monitor `slot_lag` (§5.7).
+- Dokumentasi pemasangan menyarankan `max_slot_wal_keep_size` di database sebagai pengaman terakhir. Bila batas itu terlewati, slot dinyatakan hilang (`wal_status = lost`): pipeline WAJIB berhenti dengan status `SOURCE_LOST` dan memerlukan snapshot ulang. Pipeline tidak boleh melanjutkan diam-diam dengan celah data.
+
+
+### 5.7 Plugin connector
+Semua source dan sink, termasuk yang bawaan (`kafka`, `cdc`, `file`, `jdbc`, …), adalah **plugin connector** dengan kontrak yang sama. Connector bawaan hanya plugin yang ikut dikirim bersama engine. Bagian ini mengatur source dan sink; plugin node transform memakai mekanisme yang sama dan diatur kemudian (Lampiran D.11).
+
+**Paket.** Satu plugin = satu JAR dan satu descriptor `arus-plugin.yaml` di dalamnya.
+- Plugin dirujuk dengan `id@version`, mis. `arus.cdc-postgres@1.2.0`. Id ber-namespace seperti signal type ekstensi (§4.1). Versi yang sudah terpasang immutable (P5): perubahan = versi baru.
+- Plugin WAJIB men-*shade* dependensinya sendiri. Yang boleh diambil dari engine hanya **Arus SPI** dan API Flink yang disediakan runtime. Satu job Flink memuat banyak connector dalam satu classloader, dan spike sudah menunjukkan bentroknya: Debezium membawa Jackson lama yang mematahkan Jackson milik engine, dan source CDC diam-diam butuh `flink-connector-base` serta `flink-table-api-java`.
+- Engine memverifikasi hash JAR saat dipasang dan sebelum dimuat ke job, sama seperti artefak ONNX (§12).
+
+**Descriptor.**
+
+```yaml
+id: arus.cdc-postgres
+version: 1.2.0
+kind: source                     # source | sink
+spi: ">=1.0 <2.0"                # versi Arus SPI yang didukung
+flink: ">=1.20 <2.1"
+config_schema: { $ref: config.schema.json }   # JSON Schema; field rahasia ditandai x-arus-secret: true
+capabilities:
+  boundedness: unbounded         # bounded | unbounded | both
+  resume: checkpointed           # checkpointed | from_start | none
+  ordering: { scope: global, key: null }      # global | per_key | per_partition | none
+  parallelism: { max: 1 }
+  record_id: source_position     # source_position | field | generated
+  event_time: { configurable: true }
+  operations: [snapshot, insert, update, delete]
+  snapshot: { order: none, end_marker: false }
+  max_record_bytes: 1048576
+monitors: [slot_lag]             # pemeriksaan di luar job (lihat Monitor)
+resources: [replication_slot, publication]   # dibuat di sistem pemakai (lihat Sumber daya eksternal)
+state_version: 3
+```
+
+**Capability adalah janji yang diperiksa compiler**, bukan dokumentasi. Compiler WAJIB menolak pipeline yang bergantung pada capability yang tidak dijanjikan, antara lain:
+- node stateful per subject (mis. `onnx_infer` dengan fitur riwayat) di belakang source dengan `ordering` yang tidak menjamin urutan per `subject_key` (§5.4), kecuali node dikonfigurasi menangani record tidak berurutan;
+- `snapshot.order: none` tanpa strategi snapshot di node stateful (Lampiran D.10). Uji spike menunjukkan snapshot Flink CDC tidak urut waktu, bahkan dengan PK yang urut waktu;
+- sink signal dengan `delivery: at_least_once` yang bukan upsert per `evaluation_id` (§5.5);
+- `parallelism` pipeline di atas `parallelism.max` connector.
+
+Capability sink: `delivery: exactly_once | idempotent_upsert | at_least_once`, `upsert_key`, `schema_evolution: none | add_column`.
+
+**Arus SPI (Java).** Plugin mengimplementasikan satu kelas:
+
+| Kind | Metode | Dipanggil oleh |
+|---|---|---|
+| keduanya | `validate(config) → List<Problem>` | control plane, saat pipeline disimpan dan di-deploy |
+| keduanya | `probe(config) → ProbeResult` (koneksi, hak akses, prasyarat seperti `wal_level=logical`) | control plane, tombol "uji koneksi" dan sebelum deploy |
+| source | `outputSchema(config) → Schema` | compiler (validasi schema antar-port, §5.1) |
+| sink | `acceptsSchema(config, Schema) → List<Problem>` | compiler |
+| source | `createSource(ctx) → org.apache.flink.api.connector.source.Source<ArusRecord, ?, ?>` | compiler |
+| sink | `createSink(ctx) → org.apache.flink.api.connector.sink2.Sink<ArusRecord>` | compiler |
+| keduanya | `monitors(config) → List<Monitor>` | control plane |
+
+- Source dan sink WAJIB memakai API Source (FLIP-27) dan Sink V2 Flink, supaya checkpoint, watermark, dan backpressure ditangani Flink. `SourceFunction`/`SinkFunction` lama TIDAK BOLEH dipakai.
+- UID operator diberikan compiler dari `node_id` (§5.1). Plugin TIDAK BOLEH menetapkan UID sendiri. Bila plugin menambah operator internal, UID-nya diturunkan dari UID yang diberikan (`<node_id>/<suffix>`).
+- `ctx` berisi konfigurasi yang secret-nya sudah di-resolve, `node_id`, parallelism, dan pencatat metrik. Plugin TIDAK BOLEH menulis secret ke log, metrik, atau provenance.
+
+**Record.** Source mengeluarkan `ArusRecord`: payload sesuai `outputSchema`, `record_id`, event time (bila dikonfigurasi), dan metadata `arus.source`:
+
+| Field | Isi |
+|---|---|
+| `connector` | `id@version` plugin |
+| `position` | posisi sumber yang bisa dibandingkan (offset Kafka, LSN, nama file + baris) |
+| `op` | `r | c | u | d` untuk source CDC; kosong untuk yang lain |
+| `committed_at` | waktu commit di sumber, bila ada |
+| `snapshot` | `true` untuk baris yang dibaca snapshot |
+
+`record_id` dengan `record_id: source_position` WAJIB stabil terhadap replay dari checkpoint, karena `evaluation_id` diturunkan darinya (§5.5).
+
+**Monitor.** Sebagian kegagalan connector hanya terlihat saat job mati, mis. replication slot yang terus menahan WAL (§5.6). Plugin BOLEH mendeklarasikan monitor: pemeriksaan berkala yang dijalankan **control plane di luar job Flink**, dengan ambang `warn`/`critical` dari konfigurasi source. Hasilnya menjadi event `arus.source.<monitor>` dan status pipeline. Monitor yang menyatakan sumber tidak bisa dilanjutkan (mis. slot `lost`) menghentikan pipeline dengan `SOURCE_LOST`.
+
+**Sumber daya eksternal.** Connector yang membuat sumber daya di sistem pemakai (slot, publikasi, consumer group, tabel sink) WAJIB mendeklarasikannya di descriptor (`resources`). Control plane menampilkannya dan menawarkan pembersihan saat pipeline dihapus. Pembersihan tidak pernah otomatis.
+
+**Upgrade.** Versi plugin dipin di versi pipeline. Mengganti versi plugin = versi pipeline baru, di-deploy lewat savepoint (§13).
+- `state_version` naik bila format state (split, posisi) berubah. Versi plugin baru WAJIB bisa membaca state dari `state_version` sebelumnya, atau descriptor WAJIB menyatakan `restore_from_state: false`. Untuk yang terakhir, editor memperingatkan bahwa source akan mulai dari awal atau dari posisi yang dipilih.
+
+**Uji kesesuaian.** Plugin baru dipasang hanya bila lolos test kit Arus terhadap sumber uji (container):
+- checkpoint lalu kill -9 lalu restore: tanpa record hilang, tanpa duplikat di luar jendela replay, dan `record_id` yang diputar ulang identik;
+- capability yang dijanjikan terpenuhi (mis. `ordering: per_key` diuji dengan banyak key dan parallelism > 1);
+- `validate` menolak konfigurasi salah, `probe` gagal dengan pesan yang jelas saat prasyarat tidak ada;
+- tidak ada secret di log atau metrik.
+
+Spike fraud-onnx adalah bentuk awal test kit ini (`test-restore.sh`, `test-cdc.sh`, `test-snapshot.sh`).
+
+**Kepercayaan.** Plugin berjalan di JVM yang sama dengan job dan tidak bisa dikurung secara teknis di sana. Karena itu hanya admin deployment yang boleh memasang plugin, dan setiap pemasangan diaudit. Pemakai pipeline memilih dari plugin yang sudah terpasang.
+
+---
+
+## 6. ML lifecycle
+
+### 6.1 Alur
+```
+Dataset Version ─▶ Preparation ─▶ Training Run ─▶ Assessment ─▶ Model Release ─▶ Route
+(customer-risk-v12)                               (asm-2026-001)  (risk-model-v8)   (customer-risk-route)
+```
+Mengganti dataset → training & assessment ulang → release baru → route dipindah. Pipeline tidak berubah selama kontrak kompatibel (§7.3).
+
+### 6.2 Dataset
+- Sumber: unggahan file, sink `dataset` dari pipeline, atau snapshot tabel.
+- Dataset version immutable: schema, jumlah baris, hash isi, statistik ringkas, lineage (pipeline/sink/rentang waktu).
+- Label: kolom label opsional; bisa ditambahkan dengan join ke data `feedback` saat membentuk version.
+- Disimpan sebagai Parquet/Iceberg di object storage.
+
+### 6.3 Preparation, training, assessment
+- **Preparation** berversi: validasi, feature mapping, preprocessing (scaler, encoder, imputasi), split (acak/berbasis waktu/berbasis grup subject). Preprocessing WAJIB dapat diekspor ke ONNX bersama model (sklearn `Pipeline`).
+- **Training Run**: satu/lebih kandidat algoritma + hyperparameter (grid/acak). Per signal type: unsupervised (`ANOMALY`: IsolationForest, LOF, …) atau supervised (`SUSPECT`: classifier). Output dikalibrasi (`CalibratedClassifierCV` atau setara) agar `value_kind = probability` bila memungkinkan.
+- **Assessment**: metrik pada split uji per signal type (AUC, precision/recall pada threshold, Brier/kalibrasi; untuk unsupervised: laju flag pada data acuan, stabilitas); perbandingan dengan release yang sedang dirujuk route; **rekomendasi threshold** (`uncertain`, `active`).
+- Bila release memakai fitur stateful, metrik assessment WAJIB juga dilaporkan **per state subject** (`cold` = belum punya riwayat, `warm`). Di data latih, record cold hanya sebagian kecil, sehingga rata-rata keseluruhan bisa menutupinya. Di awal stream atau setelah state hilang, hampir semua record cold. Spike fraud-onnx: FPR keseluruhan 0,5%, tetapi FPR record cold 45%.
+- Training & assessment berjalan di arus-trainer; tidak di Flink.
+
+### 6.4 Model Release
+Isi release (immutable):
+| Bagian | Isi |
+|---|---|
+| Artefak | ONNX (preprocessing + model + kalibrasi dalam satu graph), `sha256`, opset |
+| Kontrak input | daftar fitur: nama, tipe, bentuk, nullable, nilai imputasi bila ada; **aturan cold-start** untuk fitur stateful (nilai bagi subject tanpa riwayat). Trainer dan runtime WAJIB menerapkan aturan yang sama, dan nilainya diambil dari distribusi data latih (mis. median), bukan batas atas atau nilai sentinel. |
+| Kontrak output | signal type yang dihasilkan, `value_kind`, nama tensor output |
+| Threshold bawaan | dari assessment; dapat dioverride di route |
+| Baseline evidence | statistik fitur dari data training (mis. median, p5/p95) untuk evidence perbandingan |
+| Lineage | dataset version, preparation version, training run, assessment |
+| Uji kesetaraan | hasil perbandingan output sklearn vs ONNX pada sampel acuan (toleransi tercatat) |
+
+Lifecycle:
+```
+CANDIDATE ─▶ VALIDATED ─▶ RELEASED ─▶ DEPRECATED ─▶ RETIRED
+     └─(gagal validasi/kesetaraan)─▶ REJECTED
+```
+| Transisi | Gerbang |
+|---|---|
+| CANDIDATE → VALIDATED | Artefak termuat ONNX Runtime, kontrak I/O konsisten, uji kesetaraan lolos. |
+| VALIDATED → RELEASED | Disetujui pengguna berdasarkan assessment. |
+| RELEASED → DEPRECATED | Tidak lagi target utama route mana pun; masih boleh dipakai replay/rollback. |
+| DEPRECATED → RETIRED | Tidak dirujuk route mana pun; artefak disimpan sesuai retensi audit. |
+
+---
+
+## 7. Route
+
+### 7.1 Definisi
+Route adalah **pointer bernama** dari node inference ke release. Contoh:
+
+```yaml
+route: customer-risk-route
+revision: 5
+contract: customer-risk/v2          # kontrak I/O yang dijanjikan ke pipeline
+default:
+  target: risk-model-v8
+  shadow: risk-model-v9             # opsional
+rules:                              # opsional, dievaluasi berurutan
+  - match: { field: region, eq: "EU" }
+    target: risk-model-eu-v3
+    thresholds:                     # opsional, override per rule (prioritas: rule > route > release)
+      ANOMALY: { uncertain: 0.55, active: 0.8 }
+canary:                             # opsional
+  release: risk-model-v9
+  percent: 10
+  by: subject_key                   # hash deterministik → subject yang sama selalu ke release yang sama
+thresholds:                         # opsional, override threshold bawaan release
+  ANOMALY: { uncertain: 0.5, active: 0.75 }
+```
+
+### 7.2 Revisi & audit
+- Setiap perubahan route = revisi baru immutable (`route@rev`), dengan pengubah, waktu, dan alasan.
+- Rollback = revisi baru yang menunjuk release sebelumnya.
+- Perubahan route diterbitkan sebagai event `arus.route.changed` (§11.2).
+
+### 7.3 Gerbang kompatibilitas
+Route Registry WAJIB menolak revisi bila salah satu release target (default, rule, canary, shadow) tidak memenuhi:
+1. **Input**: memenuhi kontrak `contract` route (nama, tipe, bentuk fitur; fitur baru hanya boleh opsional).
+2. **Preprocessing**: tertanam di graph ONNX (sehingga input = fitur mentah sesuai kontrak).
+3. **Output**: signal type & `value_kind` sama dengan kontrak.
+4. **Threshold**: tersedia untuk setiap signal type (dari release atau override route). Bila release baru ber-`value_kind = score`, revisi WAJIB menyertakan threshold eksplisit.
+
+Perubahan yang tidak kompatibel = kontrak baru (`customer-risk/v3`) → butuh perubahan pipeline (feature mapping) → redeploy pipeline.
+
+### 7.4 Aturan pencocokan
+`rules` mencocokkan field record (`eq`, `in`, `prefix`, `range`). Ini satu-satunya mekanisme "model berbeda per segmen data". Pemakai multi-tenant (mis. attendance) memakai `tenant_id` sebagai field biasa di sini; engine tidak mengenal konsep tenant (P1).
+
+### 7.5 Penerapan di runtime
+- Route Registry menerbitkan revisi → runtime menerimanya sebagai **broadcast state**.
+- Artefak release baru dimuat dan dipanaskan di latar belakang; baru dipakai setelah siap. Record yang sedang diproses memakai revisi yang di-resolve di awal (§5.4).
+- Perubahan route TIDAK BOLEH memerlukan restart job.
+- **Start dan restore.** Broadcast state ikut checkpoint, tetapi session ONNX tidak. Saat restore, runtime WAJIB mulai memanaskan release dari broadcast state yang dipulihkan (di `initializeState`), tanpa menunggu record pertama. Selama subtask belum punya revisi aktif sama sekali, record DITAHAN sampai pemanasan selesai (dengan batas waktu, setelah itu `NOT_EVALUATED`). Perubahan route pada job yang sedang berjalan tidak pernah menahan record. (Spike: tanpa aturan ini, 100 record pertama setelah restore keluar `NOT_EVALUATED`; dengan aturan ini, 0.)
+- **Gerbang vs pemanasan.** Gerbang kompatibilitas (hash, kontrak) dijalankan sinkron dan deterministik di jalur broadcast, sehingga semua subtask menerima/menolak revisi yang sama. Pembuatan session ONNX dan warm-up WAJIB berjalan di luar thread operator; tiap subtask menukar revisi setelah session siap. Provenance mencatat revisi yang **benar-benar dipakai**. (Spike `spike/fraud-onnx`: membuat session tree ensemble 300 pohon butuh 29 dtk di ORT Java 1.20 dan memblokir stream bila dilakukan di thread operator.)
+
+| Perubahan | Dampak |
+|---|---|
+| Pindah release / canary / shadow / threshold (kontrak sama) | **Hot**, via broadcast state |
+| Ubah DAG pipeline / feature mapping / kontrak | **Redeploy** job dengan savepoint |
+
+---
+
+## 8. Universal Signal Contract v1
+
+### 8.1 Evaluation Result
+```json
+{
+  "contract_version": "1.0",
+  "evaluation_id": "ev_7f3a…",
+  "record_id": "att_987",
+  "subject": { "key": "customer_id", "value": "c_123" },
+  "occurred_at": "2026-12-04T07:58:12Z",
+  "evaluated_at": "2026-12-04T07:58:13Z",
+  "status": "COMPLETED",
+  "summary": "SIGNALED",
+  "signals": [ /* §8.2 */ ],
+  "evidence": [ /* §8.3 */ ],
+  "provenance": { /* §8.5 */ }
+}
+```
+`status`: `COMPLETED | PARTIAL | FAILED`.
+
+### 8.2 Signal
+```json
+{
+  "type": "ANOMALY",
+  "state": "ACTIVE",
+  "value": 0.82,
+  "value_kind": "probability",
+  "thresholds": { "uncertain": 0.5, "active": 0.75 },
+  "evidence_refs": ["e1"],
+  "explanation": { "key": "core.anomaly.feature_deviation", "params": { "feature": "distance_km", "value": 12.4 } },
+  "source": { "node": "risk-infer", "release": "risk-model-v8", "role": "active" }
+}
+```
+Signal yang dijanjikan kontrak tetapi tidak dapat dinilai WAJIB muncul dengan `NOT_EVALUATED`.
+
+### 8.3 Evidence
+```json
+{ "id": "e1", "kind": "feature", "name": "distance_km", "value": 12.4,
+  "baseline": { "p95": 1.8 }, "source": "risk-model-v8" }
+```
+`kind`: `feature | rule | comparison | reference`. Evidence ONNX diambil dari fitur input yang paling menyimpang dari baseline release (top-k, dikonfigurasi). Evidence node bawaan berupa `rule` (aturan yang terlanggar) atau `reference` (`record_id` duplikat). Evidence SEBAIKNYA tidak memuat data pribadi melebihi yang perlu; boleh berupa referensi.
+
+### 8.4 Explanation
+`key` + `params`, dirender konsumen dari katalog terjemahan. Katalog `core.*` disediakan engine; release dan node boleh mendaftarkan kunci sendiri.
+
+### 8.5 Provenance
+```json
+{
+  "engine_version": "0.1.0",
+  "pipeline": { "id": "attendance-checkin", "version": "4", "node": "risk-infer" },
+  "route": { "name": "customer-risk-route", "revision": 5, "rule": "default" },
+  "release": { "id": "risk-model-v8", "artifact_hash": "sha256:…" },
+  "assessment": "asm-2026-001",
+  "dataset_version": "customer-risk-v12",
+  "features": { "distance_km": 12.4, "hour_of_day": 7 },
+  "missing_features": [],
+  "subject_state": { "history": "cold", "imputed": ["secs_since_prev"] },
+  "shadow": [ { "release": "risk-model-v9", "value": { "ANOMALY": 0.64 } } ],
+  "timings_ms": { "infer": 3, "total": 5 }
+}
+```
+- `features` = nilai fitur yang **benar-benar** masuk ke model (termasuk hasil `window_aggregate`). Ini WAJIB disimpan (minimal di signal store) agar evaluasi dapat direproduksi walau state jendela waktu sudah berubah.
+- `subject_state` mencatat apakah fitur stateful berasal dari riwayat atau dari aturan cold-start release, sehingga signal pada subject baru bisa dibedakan saat review.
+- Hasil shadow tidak tampil di `signals`.
+
+### 8.6 Versi kontrak
+Aditif → minor. Ubah makna/hapus field → major; dua major didukung paralel selama transisi. Konsumen WAJIB mengabaikan field tak dikenal.
+
+---
+
+## 9. Registry & penyimpanan
+
+| Data | Penyimpanan (v0.1) |
+|---|---|
+| Registry (pipeline, dataset meta, run, assessment, release, route, signal type, audit) | PostgreSQL |
+| Artefak ONNX, dataset version, laporan | Object storage S3-compatible (MinIO), beralamat hash |
+| Signal store (Evaluation Result + provenance) | Sink `signal_store`: Iceberg/Parquet untuk analitik; opsional PostgreSQL/OLAP untuk kueri cepat |
+| State runtime | Flink state backend (RocksDB) + checkpoint di object storage |
+
+Aturan:
+- Entitas yang dirujuk evaluasi tersimpan tidak dihapus fisik; status `retired`.
+- Semua perubahan registry diaudit.
+
+---
+
+## 10. Replay & feedback
+
+### 10.1 Replay
+- Menjalankan pipeline (atau sub-DAG inference) atas data historis: rentang offset Kafka, dataset version, atau signal store (memakai `features` provenance).
+- Mode `pin: original` (route revision/release asli) atau `pin: release=<id>` untuk perbandingan sebelum memindah route.
+- Hasil replay ditulis ke sink terpisah, tidak menimpa signal asli.
+
+### 10.2 Feedback
+- Masuk lewat source `feedback`: `{ evaluation_id | record_id, signal_type?, truth: POSITIVE | NEGATIVE | UNKNOWN, source, at }`.
+- Dipakai saat membentuk dataset version berikutnya (label untuk `SUSPECT`). Engine tidak bergantung padanya untuk beroperasi.
+
+---
+
+## 11. API & event (konseptual)
+
+### 11.1 API control plane
+| Area | Endpoint |
+|---|---|
+| Pipeline | `GET/POST /v1/pipelines`, `POST /v1/pipelines/{id}/versions`, `POST …/versions/{v}:validate`, `POST …/versions/{v}:deploy`, `POST /v1/pipelines/{id}:stop` |
+| Dataset | `GET/POST /v1/datasets`, `POST /v1/datasets/{id}/versions`, `GET …/versions/{v}/profile` |
+| Preparation & training | `POST /v1/preparations`, `POST /v1/training-runs`, `GET /v1/training-runs/{id}` |
+| Assessment | `POST /v1/assessments`, `GET /v1/assessments/{id}` |
+| Release | `POST /v1/releases` (dari kandidat), `POST /v1/releases/{id}:transition`, `GET /v1/releases/{id}` |
+| Route | `GET /v1/routes/{name}`, `POST /v1/routes/{name}/revisions`, `POST /v1/routes/{name}/revisions:dry-run` (cek kompatibilitas tanpa menerapkan) |
+| Replay | `POST /v1/replays` |
+| Katalog | `GET /v1/signal-types`, `GET /v1/node-types` |
+| Plugin | `GET /v1/plugins`, `POST /v1/plugins` (pasang, admin), `POST /v1/plugins/{id}/versions/{v}:probe` (uji koneksi dengan konfigurasi) |
+
+### 11.2 Event
+| Event | Saat |
+|---|---|
+| `arus.pipeline.deployed` / `.stopped` / `.failed` | perubahan status job |
+| `arus.training.completed` | training run selesai |
+| `arus.assessment.completed` | assessment selesai |
+| `arus.release.transitioned` | lifecycle release berubah |
+| `arus.route.changed` | revisi route diterbitkan (juga dikonsumsi runtime) |
+| `arus.signal.evaluated` | (opsional, via sink) Evaluation Result |
+| `arus.plugin.installed` | plugin versi baru dipasang |
+| `arus.source.<monitor>` | monitor connector melewati ambang (mis. `arus.source.slot_lagging`, §5.6) |
+
+Amplop event: `id, type, source, time, subject, contract_version, data`.
+
+---
+
+## 12. Keamanan
+- Artefak diverifikasi hash sebelum dimuat; hanya ONNX di data plane (P7).
+- arus-trainer berjalan terisolasi (container, tanpa akses jaringan ke data plane selain object storage & control plane).
+- Kredensial source/sink disimpan sebagai referensi secret, tidak di definisi pipeline.
+- JAR plugin connector diverifikasi hash saat dipasang dan sebelum dimuat. Hanya admin yang boleh memasang plugin (§5.7).
+- Otorisasi control plane per peran: editor pipeline, data scientist (dataset/training/release), operator (deploy/route), viewer.
+
+---
+
+## 13. Persyaratan non-fungsional
+
+| Area | Persyaratan |
+|---|---|
+| Reproduksibilitas | Fitur tersimpan + release dipin → output sama (ONNX deterministik pada CPU yang sama). |
+| Degradasi | Gagal inference → `NOT_EVALUATED`, record tetap mengalir. Arus tidak boleh menjadi penghalang aliran data pemakai. |
+| Hot route | Perpindahan route berlaku tanpa restart job; target waktu propagasi dikonfigurasi (mis. < 30 dtk). |
+| Upgrade pipeline | Via savepoint; state node dengan `node_id` sama dipertahankan. |
+| Latensi | Anggaran per node inference (timeout); kelas latensi per pipeline. |
+| Observabilitas | Per pipeline/node/route/release/signal: throughput, lag, latensi, error, distribusi skor, laju ACTIVE, drift fitur vs baseline, kesepakatan shadow vs active. |
+| Privasi | Minimisasi data di evidence/provenance; retensi signal store dikonfigurasi. Keputusan berdampak signifikan bagi orang tetap milik konsumen (mis. UU PDP Pasal 10). |
+
+---
+
+## Lampiran A: Stack
+
+| Kebutuhan | Pilihan | Status |
+|---|---|---|
+| Data plane | Apache Flink (DataStream + Table API) | dikunci |
+| CDC | Flink CDC connectors | kandidat |
+| Inference | ONNX Runtime (Java API di operator Flink) | dikunci |
+| Training | sklearn + `skl2onnx`, worker Python | dikunci |
+| Registry | PostgreSQL | kandidat |
+| Object storage | S3-compatible (MinIO) | kandidat |
+| Dataset/signal store | Apache Iceberg di atas Parquet | kandidat |
+| Bus kontrol (route/release events) | Kafka | kandidat |
+| Control plane & UI | belum diputuskan | terbuka |
+
+## Lampiran B: Contoh pemakaian di attendance (non-normatif)
+- Source `cdc`/`kafka` dari event check-in → `validate` (`INVALID`, `INCOMPLETE`) → `dedup` (`DUPLICATE`) → `window_aggregate` per pegawai (jarak dari check-in sebelumnya, jam biasa) → `onnx_infer` route `attendance-anomaly` (`ANOMALY`) → `signal_merge` → sink `kafka` (topik signal) + `signal_store`.
+- Per-tenant model: rule route `match: { field: tenant_id, eq: "t_123" }`.
+- trx-attendance/UI review = konsumen signal; hasil review dikirim balik sebagai `feedback`.
+
+## Lampiran C: Yang dibawa dan ditinggalkan dari GDE v1
+| GDE v1 | Arus |
+|---|---|
+| Universal Signal Contract, evidence, explanation, provenance | **Dibawa** (tanpa scope tenant; provenance ditambah route/assessment/dataset/features) |
+| Core signal set | **Dibawa**; sinyal berbasis aturan pindah ke node bawaan |
+| Lifecycle shadow → active | **Dibawa** dalam bentuk shadow/canary di Route |
+| Evaluator SPI multi-jenis (rule, statistical, ml, external) | **Ditinggalkan**: ONNX-only |
+| Training di luar core | **Diubah**: training di dalam produk (arus-trainer) |
+| Multi-tenant scope & resolusi | **Ditinggalkan**: diganti aturan Route atas field |
+| Evaluation Profile | **Diganti** oleh definisi pipeline + Route |
+| API evaluasi sinkron | **Ditinggalkan** dari v0.1 (lihat pertanyaan terbuka) |
+
+## Lampiran D: Pertanyaan terbuka
+1. Perlukah jalur inference sinkron (HTTP) di luar stream, mis. untuk validasi saat check-in, atau cukup stream?
+2. Pipeline editor: DAG dikompilasi ke DataStream API (fleksibel) atau Flink SQL (lebih mudah dioptimasi)? Atau campuran per node.
+3. Bahasa node `map`/`filter`: ekspresi SQL, CEL, atau JSONata?
+4. Teknologi control plane & UI.
+5. Apakah `signal_merge` otomatis ditambahkan compiler bila ada >1 node penghasil signal, atau eksplisit di DAG?
+6. Evidence ONNX: cukup deviasi dari baseline, atau perlu atribusi model (mis. SHAP dihitung saat training untuk model pohon)?
+7. Kebijakan retensi default signal store, dataset, dan artefak.
+8. ~~Source `cdc`: UPDATE/DELETE dan peringatan replication slot.~~ Diputuskan di §5.6: operasi mengikuti konfigurasi seperti Debezium, dan slot diawasi oleh control plane.
+9. Perlukah `route.revision` masuk ke `evaluation_id`, agar hasil dengan ambang berbeda tidak berbagi id?
+10. **Urutan per subject selama snapshot CDC.** Snapshot dibaca per chunk primary key, bukan urutan waktu kejadian, sementara insert baru (D) bisa datang di tengah snapshot (A, B, C). Fitur stateful butuh riwayat subject yang urut dan lengkap.
+    Hasil uji spike (`test-snapshot.sh`, 6000 baris snapshot dalam 24 chunk, 1000 insert selama snapshot):
+    - Flink CDC **tidak** menyelipkan baris WAL ke tengah snapshot. Baris `op=c` pertama keluar tepat setelah baris snapshot terakhir.
+    - Insert yang PK-nya jatuh di chunk yang belum dibaca, atau di chunk terakhir yang tak berbatas atas, ikut terbaca **sebagai baris snapshot** (`op=r`): 586/1000 dengan PK acak, 1000/1000 dengan PK urut waktu.
+    - Di dalam satu chunk, urutan keluar baris tidak mengikuti PK. Bahkan dengan PK urut waktu, 52% baris snapshot datang sebelum transaksi lebih lama dari akun yang sama (91% dengan PK acak).
+
+    Opsi awal dan statusnya:
+    - *Interleave* (D langsung dinilai di tengah snapshot): tidak terjadi di Flink CDC, sehingga tidak bisa dipilih tanpa menulis ulang source.
+    - *Bootstrap per `op`* (baris `op=r` hanya mengisi state): **gugur**. `op=r` tidak berarti data lama, sehingga 574 dari 1000 transaksi live tidak dinilai.
+    - *Hybrid* (D dinilai dengan tanda `history = partial`, lalu dinilai ulang): masih mungkin, tetapi tidak menyelesaikan urutan acak di dalam snapshot itu sendiri.
+
+    Usulan yang perlu diuji: **bootstrap berdasarkan event time.** Selama snapshot, record ditahan per subject di keyed state. Saat snapshot selesai, record tiap subject diurutkan menurut event time: yang lebih lama dari waktu mulai snapshot hanya mengisi state, sedangkan yang lebih baru dinilai berurutan. Hal yang masih terbuka:
+    - penanda "snapshot selesai" yang sampai ke semua subtask, karena Flink CDC tidak mengirimkannya ke stream;
+    - batas memori untuk record yang ditahan pada tabel besar;
+    - kolom event time harus dideklarasikan di source.
+11. **Plugin connector (§5.7):**
+    - Perlukah connector Flink SQL yang sudah ada (via Table API) bisa dibungkus tanpa menulis kode, cukup descriptor + JAR aslinya? Bentrok dependensi membuat ini berisiko.
+    - Classloader terpisah per plugin, atau cukup kewajiban *shading*?
+    - Kapan plugin node transform dibuka, dan apakah memakai SPI yang sama?
+    - Format penanda "snapshot selesai" di SPI (`snapshot.end_marker`), yang dibutuhkan Lampiran D.10 tetapi tidak disediakan Flink CDC.
