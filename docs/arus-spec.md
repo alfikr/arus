@@ -35,7 +35,7 @@ Arus adalah **engine stream ETL berbasis Flink** (sekelas NiFi / Debezium) denga
 | P7 | **ONNX-only inference** | Satu-satunya runtime model adalah ONNX Runtime. Format yang mengeksekusi kode saat dimuat (pickle/joblib) TIDAK BOLEH dimuat di data plane. |
 
 ### 1.3 Non-goals
-- **Multi-tenancy di dalam engine.** Satu deployment Arus = satu ruang kerja. Kebutuhan per-tenant milik pemakai diselesaikan lewat data (field biasa + aturan Route, §7.4) atau deployment terpisah.
+- **Multi-tenancy di dalam engine.** Satu deployment Arus = satu ruang kerja. Kebutuhan per-tenant milik pemakai diselesaikan lewat data (field biasa + aturan Route, §7.4) atau deployment terpisah. Domain (§9.1) mengelompokkan pekerjaan di dalam satu ruang kerja, bukan memisahkan pelanggan.
 - Workflow review / case management.
 - Serving model di luar ONNX, atau inference sinkron request/response sebagai jalur utama (lihat pertanyaan terbuka).
 - Rules engine bisnis. Aturan sederhana adalah node Transform; signal berbasis aturan hanya dari node signal bawaan (§5.3).
@@ -50,12 +50,15 @@ Arus adalah **engine stream ETL berbasis Flink** (sekelas NiFi / Debezium) denga
 | **Node** | Unit di DAG dengan tipe, konfigurasi, port input/output, dan schema record. |
 | **Record** | Satu unit data yang mengalir; WAJIB punya `record_id` setelah node source. |
 | **Subject key** | Field yang mengidentifikasi hal yang dinilai (mis. `customer_id`); dipakai untuk partisi, fitur jendela waktu, dan canary. |
+| **Domain** | Pengelompokan organisasi atas pipeline, ML context, feature set, dataset, model, dan route: kepemilikan, hak akses, tampilan. Runtime tidak pernah membacanya, dan domain bukan tenant (§1.3, §9.1). |
+| **ML Context** | Pertanyaan yang dijawab model: subject key, feature set version, signal type yang dihasilkan, definisi label, dan aturan input. Berversi; satu Route melayani satu ML context (§6.5). |
+| **Feature Set** | Definisi fitur berversi: nama, tipe, asal (field atau turunan), sifat stateful, dan aturan cold-start (§6.5). |
 | **Dataset** | Kumpulan data berlabel/tidak berlabel untuk training; punya banyak **Dataset Version** immutable. |
 | **Preparation** | Langkah berversi: validasi, feature mapping, preprocessing, split. |
 | **Training Run** | Eksekusi training satu/lebih kandidat algoritma atas satu dataset version + preparation. |
 | **Assessment** | Penilaian kandidat model terhadap split uji; menghasilkan laporan metrik dan rekomendasi threshold. (Bukan "evaluation" agar tidak rancu dengan evaluasi runtime.) |
-| **Model Release** | Artefak ONNX immutable + kontrak I/O + kalibrasi + baseline evidence + laporan assessment + lineage. |
-| **Route** | Nama stabil yang menunjuk ke release (dengan strategi & aturan). Setiap perubahan = **Route Revision**. |
+| **Model Release** | Versi immutable dari sebuah Model (`MODEL_VERSION`): artefak ONNX yang dibuat untuk satu ML context version + kalibrasi + baseline evidence + laporan assessment + lineage. |
+| **Route** | Nama stabil yang menunjuk ke release untuk satu ML context (dengan strategi & aturan). Setiap perubahan = **Route Revision**. |
 | **Signal Type** | Jenis signal dengan arti universal (mis. `ANOMALY`). |
 | **Signal** | Hasil satu signal type untuk satu record pada satu node evaluasi. |
 | **Evaluation** | Satu kejadian node inference/signal menilai satu record → `evaluation_id`. |
@@ -140,7 +143,7 @@ Arus adalah **engine stream ETL berbasis Flink** (sekelas NiFi / Debezium) denga
 | **Signal bawaan** | `validate`, `dedup`, `late_data` (§5.3) |
 | **Inference** | `onnx_infer` (§5.4) |
 | **Combine** | `signal_merge` (§5.4) |
-| **Router** | `route_by` (kondisi atas field/signal → port output berbeda) |
+| **Router** | `route_by` (kondisi atas field/signal → port output berbeda), `context_dispatch` (aturan → ML context yang menilai record, §5.9) |
 | **Sink** | `kafka`, `jdbc` (upsert), `file`/`iceberg`, `signal_store`, `dataset` (menulis ke Dataset sebagai kandidat version) |
 
 Source dan sink adalah plugin connector (§5.7), termasuk yang bawaan. Node jenis lain ditambahkan sebagai plugin dengan pola yang sama: descriptor (config schema, port, schema I/O), implementasi operator Flink, dan validator konfigurasi (Lampiran D.11).
@@ -158,13 +161,13 @@ Node signal bawaan BOLEH dikonfigurasi untuk meneruskan record (dengan signal te
 
 ### 5.4 Node inference & penggabungan
 `onnx_infer`:
-- Konfigurasi: `route` (nama Route), `subject_key`, `feature_mapping` (field record → input kontrak release), `on_missing` (`not_evaluated` | `impute_declared`).
+- Konfigurasi: `route` (nama Route), `subject_key`, `feature_mapping` (field record → fitur di feature set context route), `on_missing` (`not_evaluated` | `impute_declared`).
 - Per record: resolusi route **sekali** → pilih release → bentuk tensor → ONNX Runtime → kalibrasi (bila belum di dalam graph) → threshold → signal + evidence + provenance.
 - Gagal/timeout → signal `NOT_EVALUATED`, record tetap diteruskan (degradasi, §13).
 - Fitur stateful (mis. selisih dengan transaksi sebelumnya per subject) mengandaikan urutan event per subject. Source WAJIB dipartisi per `subject_key` (mis. key topik Kafka), atau node WAJIB menangani record yang datang tidak berurutan: event time state tidak boleh mundur, dan record itu ditandai di provenance. Spike fraud-onnx: source yang dibaca paralel tanpa partisi per akun membuat separuh record punya jeda waktu negatif atau berjam-jam.
 - Output record = record asli + lampiran `arus.evaluation` (kontrak §8), atau hanya signal ke port terpisah (konfigurasi).
 
-`signal_merge`: menggabungkan signal dari beberapa node atas `record_id` yang sama menjadi satu Evaluation Result dengan summary. Strategi per signal type: `max` (bawaan), `weighted_mean`, `priority`, `any_active`/`all_active` (boolean). Registry WAJIB menolak penggabungan `probability` dengan `score` tanpa kalibrasi.
+`signal_merge`: menggabungkan signal dari beberapa node atas `record_id` yang sama menjadi satu Evaluation Result dengan summary. Strategi per signal type: `max` (bawaan), `weighted_mean`, `priority`, `any_active`/`all_active` (boolean). Registry WAJIB menolak penggabungan `probability` dengan `score` tanpa kalibrasi. Di belakang `context_dispatch`, daftar signal yang diharapkan mengikuti context yang terpilih (§5.9).
 
 ### 5.5 Identitas & semantik pengiriman
 - `record_id`: diambil dari field yang dikonfigurasi di source, atau dibangkitkan deterministik dari (source, partisi, offset).
@@ -344,21 +347,80 @@ Monitor connector (slot, §5.6) tetap berlaku.
 
 *Catatan non-normatif:* bila kebutuhan hanya replikasi dan tidak akan pernah lebih, Flink CDC pipeline YAML atau Debezium dengan JDBC sink lebih ringan karena tanpa control plane. Arus berguna bila aliran itu kelak perlu disaring, diperkaya, atau dinilai tanpa ganti alat.
 
+
+### 5.9 Pemilihan context (`context_dispatch`)
+Satu jenis event bisa perlu dinilai oleh beberapa ML context, dan event jenis lain oleh context yang berbeda. Node `context_dispatch` memilih **context mana** yang menilai setiap record. Pemilihan **model** di dalam satu context tetap urusan Route (§7). Contoh pemakaiannya: JEV memilih antara FRAUD, CREDIT_RISK, dan CLASSIFICATION.
+
+```
+source → ekstraksi fitur → context_dispatch (JEV)
+                              ├─ FRAUD          → onnx_infer[fraud-route]
+                              ├─ CREDIT_RISK    → onnx_infer[credit-risk-route]
+                              ├─ CLASSIFICATION → onnx_infer[classification-route]
+                              └─ unmatched      → sink
+                           → signal_merge → sink
+```
+
+```yaml
+node: jev
+type: context_dispatch
+mode: all_matches                  # all_matches (bawaan) | first_match
+rules:
+  - id: payment
+    when: "event_type == 'PAYMENT'"
+    contexts: [FRAUD, CREDIT_RISK]
+  - id: merchant-signup
+    when: "event_type == 'MERCHANT_SIGNUP'"
+    contexts: [CLASSIFICATION]
+on_no_match: unmatched_port        # unmatched_port | default | drop
+default_contexts: []               # dipakai bila on_no_match = default
+```
+
+**Aturan.** `context_dispatch` hanya berbasis aturan deklaratif, bukan model.
+- `when` memakai bahasa ekspresi yang sama dengan `map`/`filter` (Lampiran D.3), dan hanya boleh membaca field record serta output node sebelumnya. Lookup eksternal dan waktu sistem tidak boleh dipakai, sehingga record yang sama selalu mendapat context yang sama, termasuk saat replay (§10.1).
+- `all_matches` menjalankan gabungan context dari semua aturan yang cocok. `first_match` berhenti di aturan pertama yang cocok.
+- Setiap aturan WAJIB punya `id` stabil. Id itu masuk provenance.
+
+**Port dan pemeriksaan compiler.**
+- Node punya satu port output per context yang disebut di aturan, ditambah port `unmatched`. Record disalin ke setiap port yang terpilih.
+- Node `onnx_infer` di belakang port sebuah context WAJIB memakai Route yang melayani context itu (§6.5). Bila tidak, compiler menolak pipeline.
+- Ekspresi `when` diperiksa terhadap schema port input saat validasi.
+- Editor menyediakan uji kering atas sampel data: sebaran record per context, jumlah yang `unmatched`, dan aturan yang tidak pernah cocok.
+
+**Record tanpa context.** Record tidak boleh hilang diam-diam.
+- `unmatched_port` (bawaan): record keluar lewat port `unmatched`. Compiler WAJIB menolak pipeline bila port itu tidak tersambung.
+- `default`: record dikirim ke `default_contexts`.
+- `drop`: record dibuang. Pilihan ini harus ditulis eksplisit, editor memperingatkannya, dan record yang dibuang dihitung di `dispatch_unmatched_total`.
+
+**Penggabungan.** `signal_merge` di belakang dispatch WAJIB memakai hasil dispatch sebagai daftar context yang diharapkan untuk record itu:
+- context yang terpilih tetapi tidak menghasilkan signal tampil sebagai `NOT_EVALUATED`;
+- context yang memang tidak terpilih tidak tampil sama sekali.
+
+Tanpa aturan ini, "tidak dinilai karena gagal" tidak bisa dibedakan dari "tidak dinilai karena tidak dipilih".
+
+**Fitur stateful dan data latih.** Dispatch mengubah apa yang dilihat state sebuah context.
+- Fitur stateful yang dihitung **setelah** dispatch hanya melihat event yang dipilih untuk context itu. Contoh: "jeda sejak transaksi sebelumnya" di cabang FRAUD tidak menghitung event yang tidak dikirim ke FRAUD.
+- Fitur yang dihitung **sebelum** dispatch melihat semua event.
+- Dataset version untuk sebuah context WAJIB dibentuk dengan aturan dispatch dan letak perhitungan fitur yang sama dengan pipeline yang memakainya, dan mencatat versi pipeline sumbernya (§6.2). Bila tidak, model dilatih atas data yang berbeda dari yang dinilainya di produksi.
+- Subject key boleh berbeda per cabang (mis. FRAUD per akun, CREDIT_RISK per nasabah). Fitur stateful bersama sebelum dispatch hanya mungkin untuk subject key yang sama.
+
+**Perubahan aturan.** Aturan dispatch adalah bagian definisi pipeline. Mengubahnya = versi pipeline baru, di-deploy lewat savepoint (§13). Node inference di tiap cabang mempertahankan `node_id`, sehingga state-nya tidak hilang. Pindah model di sebuah context tetap hot lewat Route.
+
 ---
 
 ## 6. ML lifecycle
 
 ### 6.1 Alur
 ```
-Dataset Version ─▶ Preparation ─▶ Training Run ─▶ Assessment ─▶ Model Release ─▶ Route
-(customer-risk-v12)                               (asm-2026-001)  (risk-model-v8)   (customer-risk-route)
+ML Context Version ─▶ Dataset Version ─▶ Preparation ─▶ Training Run ─▶ Assessment ─▶ Model Release ─▶ Route
+(customer-risk@2)     (customer-risk-v12)                               (asm-2026-001)  (risk-model-v8)   (customer-risk-route)
 ```
-Mengganti dataset → training & assessment ulang → release baru → route dipindah. Pipeline tidak berubah selama kontrak kompatibel (§7.3).
+ML context version menetapkan pertanyaannya (§6.5); semua langkah sesudahnya dibuat untuk context version itu. Mengganti dataset → training & assessment ulang → release baru → route dipindah. Pipeline tidak berubah selama context version sama (§7.3).
 
 ### 6.2 Dataset
 - Sumber: unggahan file, sink `dataset` dari pipeline, atau snapshot tabel.
 - Dataset version immutable: schema, jumlah baris, hash isi, statistik ringkas, lineage (pipeline/sink/rentang waktu).
 - Label: kolom label opsional; bisa ditambahkan dengan join ke data `feedback` saat membentuk version.
+- Dataset version yang dibentuk dari pipeline dengan `context_dispatch` mencatat versi pipeline itu, karena aturan dispatch menentukan event mana yang masuk ke context (§5.9).
 - Disimpan sebagai Parquet/Iceberg di object storage.
 
 ### 6.3 Preparation, training, assessment
@@ -373,11 +435,12 @@ Isi release (immutable):
 | Bagian | Isi |
 |---|---|
 | Artefak | ONNX (preprocessing + model + kalibrasi dalam satu graph), `sha256`, opset |
-| Kontrak input | daftar fitur: nama, tipe, bentuk, nullable, nilai imputasi bila ada; **aturan cold-start** untuk fitur stateful (nilai bagi subject tanpa riwayat). Trainer dan runtime WAJIB menerapkan aturan yang sama, dan nilainya diambil dari distribusi data latih (mis. median), bukan batas atas atau nilai sentinel. |
-| Kontrak output | signal type yang dihasilkan, `value_kind`, nama tensor output |
+| ML context version | context yang dijawab release ini (§6.5). Kontrak input dan output berasal dari sana. |
+| Kontrak input | salinan definisi fitur dari feature set version context: nama, tipe, bentuk, nullable, nilai imputasi bila ada; **aturan cold-start** untuk fitur stateful (nilai bagi subject tanpa riwayat). Disalin ke manifest supaya runtime tidak bergantung pada registry saat memuat release. Trainer dan runtime WAJIB menerapkan aturan yang sama, dan nilainya diambil dari distribusi data latih (mis. median), bukan batas atas atau nilai sentinel. |
+| Kontrak output | signal type yang dihasilkan (sesuai context), `value_kind`, nama tensor output |
 | Threshold bawaan | dari assessment; dapat dioverride di route |
 | Baseline evidence | statistik fitur dari data training (mis. median, p5/p95) untuk evidence perbandingan |
-| Lineage | dataset version, preparation version, training run, assessment |
+| Lineage | ML context version, dataset version, preparation version, training run, assessment |
 | Uji kesetaraan | hasil perbandingan output sklearn vs ONNX pada sampel acuan (toleransi tercatat) |
 
 Lifecycle:
@@ -387,10 +450,32 @@ CANDIDATE ─▶ VALIDATED ─▶ RELEASED ─▶ DEPRECATED ─▶ RETIRED
 ```
 | Transisi | Gerbang |
 |---|---|
-| CANDIDATE → VALIDATED | Artefak termuat ONNX Runtime, kontrak I/O konsisten, uji kesetaraan lolos. |
+| CANDIDATE → VALIDATED | Artefak termuat ONNX Runtime, kontrak I/O sama dengan ML context version-nya, uji kesetaraan lolos. |
 | VALIDATED → RELEASED | Disetujui pengguna berdasarkan assessment. |
 | RELEASED → DEPRECATED | Tidak lagi target utama route mana pun; masih boleh dipakai replay/rollback. |
 | DEPRECATED → RETIRED | Tidak dirujuk route mana pun; artefak disimpan sesuai retensi audit. |
+
+
+### 6.5 ML context dan feature set
+**ML context** adalah pertanyaan yang dijawab model: hal apa yang dinilai, dengan masukan apa, dan keluarannya berarti apa. Context dimiliki satu domain dan berversi (`customer-risk@2`). Makna domain ada di isi context buatan pemakai, bukan di engine (P1).
+
+| Isi context version | Contoh |
+|---|---|
+| Subject key | `account_id` |
+| Feature set version | `txn-features@4` |
+| Signal type yang dihasilkan | `ANOMALY` (dan `value_kind` yang dijanjikan) |
+| Definisi label | arti `POSITIVE`/`NEGATIVE`, wajib bila context menghasilkan `SUSPECT` |
+| Aturan input | perilaku fitur hilang (`on_missing`) dan record tidak berurutan |
+
+- Setiap perubahan isi = context version baru. Context version immutable (P5).
+- Dataset version, release, dan route revision masing-masing terikat ke **tepat satu** context version. Inilah yang membuat lineage P4 utuh: dari signal ke route revision, release, dataset version, sampai definisi pertanyaannya.
+- **Context vs Route.** Context menjawab "pertanyaannya apa" dan jarang berubah. Route menjawab "model mana yang menjawab sekarang" dan sering berubah. Satu Route melayani satu context.
+
+**Feature set** adalah definisi fitur berversi milik domain, dipakai oleh satu atau lebih context. Per fitur: nama, tipe, bentuk, nullable, asal (field record atau turunan stateful seperti selisih waktu dengan transaksi sebelumnya per subject), dan aturan cold-start. Trainer membentuk fitur dari definisi ini, dan release menyalinnya ke manifest (§6.4), sehingga trainer dan runtime tidak bisa berbeda tanpa ketahuan. Spike fraud-onnx: FPR record cold 45% karena aturan cold-start trainer dan runtime tidak satu sumber.
+
+**Berbagi model antar-domain.** `MODEL.visibility` bernilai `domain` (bawaan) atau `shared`.
+- Release dari model `shared` boleh menjadi target route di domain lain, dengan syarat route itu melayani context version yang sama dengan release. Context-nya tetap milik domain asal.
+- Release membawa baseline evidence yang diturunkan dari data latih, dan evidence itu ikut keluar di signal (§8.3). Mengubah model menjadi `shared` WAJIB dikonfirmasi dengan peringatan itu, dan diaudit.
 
 ---
 
@@ -402,7 +487,7 @@ Route adalah **pointer bernama** dari node inference ke release. Contoh:
 ```yaml
 route: customer-risk-route
 revision: 5
-contract: customer-risk/v2          # kontrak I/O yang dijanjikan ke pipeline
+context: customer-risk@2            # ML context version (§6.5): kontrak I/O yang dijanjikan ke pipeline
 default:
   target: risk-model-v8
   shadow: risk-model-v9             # opsional
@@ -426,12 +511,12 @@ thresholds:                         # opsional, override threshold bawaan releas
 
 ### 7.3 Gerbang kompatibilitas
 Route Registry WAJIB menolak revisi bila salah satu release target (default, rule, canary, shadow) tidak memenuhi:
-1. **Input**: memenuhi kontrak `contract` route (nama, tipe, bentuk fitur; fitur baru hanya boleh opsional).
-2. **Preprocessing**: tertanam di graph ONNX (sehingga input = fitur mentah sesuai kontrak).
-3. **Output**: signal type & `value_kind` sama dengan kontrak.
+1. **Context**: release dibuat untuk context version yang sama dengan `context` route. Kontrak input (feature set version) dan output (signal type, `value_kind`) mengikuti dari sana.
+2. **Preprocessing**: tertanam di graph ONNX (sehingga input = fitur mentah sesuai feature set).
+3. **Manifest**: definisi fitur dan aturan cold-start di manifest sama dengan feature set version context (hash cocok).
 4. **Threshold**: tersedia untuk setiap signal type (dari release atau override route). Bila release baru ber-`value_kind = score`, revisi WAJIB menyertakan threshold eksplisit.
 
-Perubahan yang tidak kompatibel = kontrak baru (`customer-risk/v3`) → butuh perubahan pipeline (feature mapping) → redeploy pipeline.
+Perubahan yang tidak kompatibel = context version baru (`customer-risk@3`) → route pindah context lewat revisi yang juga mengubah pipeline (feature mapping) → redeploy pipeline.
 
 ### 7.4 Aturan pencocokan
 `rules` mencocokkan field record (`eq`, `in`, `prefix`, `range`). Ini satu-satunya mekanisme "model berbeda per segmen data". Pemakai multi-tenant (mis. attendance) memakai `tenant_id` sebagai field biasa di sini; engine tidak mengenal konsep tenant (P1).
@@ -445,8 +530,8 @@ Perubahan yang tidak kompatibel = kontrak baru (`customer-risk/v3`) → butuh pe
 
 | Perubahan | Dampak |
 |---|---|
-| Pindah release / canary / shadow / threshold (kontrak sama) | **Hot**, via broadcast state |
-| Ubah DAG pipeline / feature mapping / kontrak | **Redeploy** job dengan savepoint |
+| Pindah release / canary / shadow / threshold (context version sama) | **Hot**, via broadcast state |
+| Ubah DAG pipeline / feature mapping / context version | **Redeploy** job dengan savepoint |
 
 ---
 
@@ -500,6 +585,7 @@ Signal yang dijanjikan kontrak tetapi tidak dapat dinilai WAJIB muncul dengan `N
 {
   "engine_version": "0.1.0",
   "pipeline": { "id": "attendance-checkin", "version": "4", "node": "risk-infer" },
+  "context": "customer-risk@2",
   "route": { "name": "customer-risk-route", "revision": 5, "rule": "default" },
   "release": { "id": "risk-model-v8", "artifact_hash": "sha256:…" },
   "assessment": "asm-2026-001",
@@ -507,6 +593,7 @@ Signal yang dijanjikan kontrak tetapi tidak dapat dinilai WAJIB muncul dengan `N
   "features": { "distance_km": 12.4, "hour_of_day": 7 },
   "missing_features": [],
   "subject_state": { "history": "cold", "imputed": ["secs_since_prev"] },
+  "dispatch": { "node": "jev", "rules": ["payment"], "contexts": ["FRAUD", "CREDIT_RISK"] },
   "shadow": [ { "release": "risk-model-v9", "value": { "ANOMALY": 0.64 } } ],
   "timings_ms": { "infer": 3, "total": 5 }
 }
@@ -514,6 +601,7 @@ Signal yang dijanjikan kontrak tetapi tidak dapat dinilai WAJIB muncul dengan `N
 - `features` = nilai fitur yang **benar-benar** masuk ke model (termasuk hasil `window_aggregate`). Ini WAJIB disimpan (minimal di signal store) agar evaluasi dapat direproduksi walau state jendela waktu sudah berubah.
 - `subject_state` mencatat apakah fitur stateful berasal dari riwayat atau dari aturan cold-start release, sehingga signal pada subject baru bisa dibedakan saat review.
 - Hasil shadow tidak tampil di `signals`.
+- `dispatch` hanya ada bila record melewati `context_dispatch`: aturan yang cocok dan context yang terpilih (§5.9).
 
 ### 8.6 Versi kontrak
 Aditif → minor. Ubah makna/hapus field → major; dua major didukung paralel selama transisi. Konsumen WAJIB mengabaikan field tak dikenal.
@@ -532,6 +620,103 @@ Aditif → minor. Ubah makna/hapus field → major; dua major didukung paralel s
 Aturan:
 - Entitas yang dirujuk evaluasi tersimpan tidak dihapus fisik; status `retired`.
 - Semua perubahan registry diaudit.
+
+### 9.1 Model registry
+```mermaid
+erDiagram
+  DOMAIN ||--o{ PIPELINE : owns
+  DOMAIN ||--o{ ML_CONTEXT : owns
+  DOMAIN ||--o{ FEATURE_SET : owns
+  DOMAIN ||--o{ DATASET : owns
+  DOMAIN ||--o{ MODEL : owns
+  DOMAIN ||--o{ ROUTE : owns
+  PIPELINE ||--o{ PIPELINE_VERSION : versions
+  ML_CONTEXT ||--o{ ML_CONTEXT_VERSION : versions
+  FEATURE_SET ||--o{ FEATURE_SET_VERSION : versions
+  DATASET ||--o{ DATASET_VERSION : versions
+  MODEL ||--o{ MODEL_VERSION : "versions (release)"
+  ROUTE ||--o{ ROUTE_REVISION : revisions
+  ML_CONTEXT_VERSION }o--|| FEATURE_SET_VERSION : uses
+  ML_CONTEXT_VERSION }o--|{ SIGNAL_TYPE : emits
+  DATASET_VERSION }o--|| ML_CONTEXT_VERSION : "built for"
+  MODEL }o--|| ML_CONTEXT : answers
+  TRAINING_RUN }o--|| DATASET_VERSION : "trains on"
+  TRAINING_RUN ||--o{ MODEL_VERSION : produces
+  ASSESSMENT }o--|| MODEL_VERSION : assesses
+  MODEL_VERSION }o--|| ML_CONTEXT_VERSION : "built for"
+  ROUTE }o--|| ML_CONTEXT : serves
+  ROUTE_REVISION }o--|| ML_CONTEXT_VERSION : pins
+  ROUTE_REVISION }o--|{ MODEL_VERSION : targets
+  PIPELINE_VERSION }o--o{ ROUTE : references
+
+  DOMAIN {
+    uuid domain_id PK
+    string domain_key UK
+    string name
+    string description
+    string status
+  }
+  ML_CONTEXT {
+    uuid context_id PK
+    uuid domain_id FK
+    string context_key
+    string status
+  }
+  ML_CONTEXT_VERSION {
+    uuid context_version_id PK
+    uuid context_id FK
+    int version
+    string subject_key
+    uuid feature_set_version_id FK
+    json label_definition
+    json input_rules
+  }
+  FEATURE_SET_VERSION {
+    uuid feature_set_version_id PK
+    uuid feature_set_id FK
+    int version
+    json features
+    string content_hash
+  }
+  DATASET_VERSION {
+    uuid dataset_version_id PK
+    uuid dataset_id FK
+    int version
+    uuid context_version_id FK
+    string content_hash
+    json lineage
+  }
+  MODEL {
+    uuid model_id PK
+    uuid domain_id FK
+    uuid context_id FK
+    string model_key
+    string visibility
+  }
+  MODEL_VERSION {
+    uuid model_version_id PK
+    uuid model_id FK
+    uuid context_version_id FK
+    uuid training_run_id FK
+    string artifact_sha256
+    string lifecycle
+  }
+  ROUTE_REVISION {
+    uuid route_revision_id PK
+    uuid route_id FK
+    int revision
+    uuid context_version_id FK
+    json targets
+  }
+```
+
+Aturan:
+- `*_key` unik per domain (`DOMAIN.domain_key` unik global). Relasi memakai uuid; manusia dan definisi pipeline memakai key.
+- Tabel `*_VERSION` dan `ROUTE_REVISION` hanya ditambah, tidak diubah (P5).
+- Konsistensi context: `MODEL_VERSION.context_version_id` WAJIB merupakan versi dari `MODEL.context_id`. Ini juga berlaku untuk `ROUTE_REVISION` terhadap `ROUTE`. Release yang menjadi target route revision WAJIB punya context version yang sama dengan revisi itu (§7.3).
+- `TRAINING_RUN` memakai dataset version dengan context version yang sama dengan release yang dihasilkannya.
+- **Domain bukan tenant.** Runtime, Route, dan Universal Signal tidak membawa domain. Domain hanya dipakai control plane untuk kepemilikan, hak akses (§12), dan tampilan. Kebutuhan per-tenant pemakai tetap lewat field biasa dan aturan Route (§7.4).
+- Preparation version, assessment, dan signal type tidak digambar lengkap di sini; isinya mengikuti §6.3 dan §4.
 
 ---
 
@@ -554,6 +739,8 @@ Aturan:
 | Area | Endpoint |
 |---|---|
 | Pipeline | `GET/POST /v1/pipelines`, `POST /v1/pipelines/{id}/versions`, `POST …/versions/{v}:validate`, `POST …/versions/{v}:deploy`, `POST /v1/pipelines/{id}:stop` |
+| Domain | `GET/POST /v1/domains` |
+| ML context & feature set | `GET/POST /v1/contexts`, `POST /v1/contexts/{key}/versions`, `GET/POST /v1/feature-sets`, `POST /v1/feature-sets/{key}/versions` |
 | Dataset | `GET/POST /v1/datasets`, `POST /v1/datasets/{id}/versions`, `GET …/versions/{v}/profile` |
 | Preparation & training | `POST /v1/preparations`, `POST /v1/training-runs`, `GET /v1/training-runs/{id}` |
 | Assessment | `POST /v1/assessments`, `GET /v1/assessments/{id}` |
@@ -584,7 +771,7 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 - arus-trainer berjalan terisolasi (container, tanpa akses jaringan ke data plane selain object storage & control plane).
 - Kredensial source/sink disimpan sebagai referensi secret, tidak di definisi pipeline.
 - JAR plugin connector diverifikasi hash saat dipasang dan sebelum dimuat. Hanya admin yang boleh memasang plugin (§5.7).
-- Otorisasi control plane per peran: editor pipeline, data scientist (dataset/training/release), operator (deploy/route), viewer.
+- Otorisasi control plane per peran: editor pipeline, data scientist (dataset/training/release), operator (deploy/route), viewer. Peran diberikan per domain (§9.1).
 
 ---
 
@@ -674,3 +861,10 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 12. **Replikasi (§5.8):**
     - Snapshot awal ke tujuan lewat upsert JDBC baris per baris bisa lambat untuk tabel besar. Perlukah mode muat massal (mis. `COPY`/`LOAD DATA`) khusus fase snapshot?
     - Perlukah pemeriksaan konsistensi sumber–tujuan (jumlah baris atau checksum per rentang key) sebagai fitur bawaan?
+13. **Domain dan berbagi lintas domain (§6.5, §9.1):**
+    - Bolehkah feature set dan ML context juga `shared`, atau hanya model?
+    - Bolehkah pipeline di domain B memakai route milik domain A, atau route selalu satu domain dengan pipeline-nya?
+    - Pindah domain (mis. reorganisasi tim): didukung, atau buat ulang?
+14. **Context dispatch dan output kategori (§5.9):**
+    - Context seperti CLASSIFICATION mengeluarkan kelas, bukan penilaian ya/tidak. Perlu `value_kind: category` (kelas + sebaran peluang) di §4/§8, atau satu signal biner per kelas?
+    - Perlukah aturan dispatch bisa diubah tanpa redeploy (seperti Route), atau cukup lewat versi pipeline?
