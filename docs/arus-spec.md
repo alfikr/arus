@@ -62,6 +62,7 @@ Arus adalah **engine stream ETL berbasis Flink** (sekelas NiFi / Debezium) denga
 | **Signal Type** | Jenis signal dengan arti universal (mis. `ANOMALY`). |
 | **Signal** | Hasil satu signal type untuk satu record pada satu node evaluasi. |
 | **Evaluation** | Satu kejadian node inference/signal menilai satu record → `evaluation_id`. |
+| **Field terlindungi** | Field data sensitif yang dienkripsi (atau dibuang) di batas source dan hanya didekripsi di sink yang diizinkan (§5.10). |
 | **Plugin connector** | Paket JAR + descriptor yang menyediakan satu jenis source atau sink, dengan capability yang diperiksa compiler (§5.7). |
 | **Feedback** | Label kebenaran lapangan yang masuk lewat source feedback, di-join ke evaluasi untuk dataset berikutnya. |
 
@@ -268,6 +269,7 @@ Capability sink: `delivery: exactly_once | idempotent_upsert | at_least_once`, `
 - Source dan sink WAJIB memakai API Source (FLIP-27) dan Sink V2 Flink, supaya checkpoint, watermark, dan backpressure ditangani Flink. `SourceFunction`/`SinkFunction` lama TIDAK BOLEH dipakai.
 - UID operator diberikan compiler dari `node_id` (§5.1). Plugin TIDAK BOLEH menetapkan UID sendiri. Bila plugin menambah operator internal, UID-nya diturunkan dari UID yang diberikan (`<node_id>/<suffix>`).
 - `ctx` berisi konfigurasi yang secret-nya sudah di-resolve, `node_id`, parallelism, dan pencatat metrik. Plugin TIDAK BOLEH menulis secret ke log, metrik, atau provenance.
+- Perlindungan field (§5.10) dijalankan runtime, bukan plugin. Source plugin mengeluarkan record plaintext ke pembungkus runtime di operator yang sama. Sink plugin menerima field yang sudah didekripsi hanya untuk field di `decrypt`. Plugin TIDAK BOLEH menyimpan, mencatat, atau meneruskan plaintext ke tempat lain.
 
 **Record.** Source mengeluarkan `ArusRecord`: payload sesuai `outputSchema`, `record_id`, event time (bila dikonfigurasi), dan metadata `arus.source`:
 
@@ -418,6 +420,65 @@ default_contexts: []               # dipakai bila on_uncertain = default
 - Subject key boleh berbeda per cabang. Fitur stateful bersama sebelum dispatch hanya mungkin untuk subject key yang sama.
 
 **Perubahan.** `map` adalah bagian definisi pipeline: mengubahnya = versi pipeline baru, di-deploy lewat savepoint (§13), dan state tiap cabang tetap karena `node_id` tidak berubah. Model pemilih context berganti hot lewat Route-nya.
+
+
+### 5.10 Perlindungan field sensitif
+Field sensitif di dalam data (mis. NIK, nomor kartu, password, token) dilindungi **di batas source**: dienkripsi atau dibuang begitu record dibaca, dan hanya bisa didekripsi di sink yang diizinkan. Node transform, inference, state Flink, checkpoint, dataset, dan signal store hanya pernah melihat ciphertext. Ini berbeda dengan kredensial koneksi connector, yang diatur sebagai referensi secret (§12).
+
+```yaml
+source:
+  type: cdc
+  connector: arus.cdc-postgres@1.2.0
+  protect:
+    key: secret://arus/pii-key            # referensi secret store; tidak pernah di definisi pipeline
+    fields:
+      card_number: { mode: randomized }    # bawaan
+      nik:         { mode: deterministic }
+      password:    { mode: drop }
+    derive:                                # dihitung dari plaintext sebelum enkripsi
+      card_bin: "substr(card_number, 0, 6)"
+sink:
+  type: jdbc
+  decrypt: [card_number, nik]              # eksplisit per sink
+```
+
+**Mode.**
+
+| Mode | Isi field setelah source | Boleh dipakai untuk |
+|---|---|---|
+| `randomized` (bawaan) | AEAD (mis. AES-GCM): nilai sama menghasilkan ciphertext berbeda | diteruskan, cek null |
+| `deterministic` | token deterministik (mis. AES-SIV atau HMAC): nilai sama menghasilkan token sama | seperti `randomized`, ditambah cek kesamaan, `subject_key`, key `context_dispatch`, dedup, join |
+| `drop` | field dibuang | tidak ada; field tidak pernah masuk pipeline |
+
+`deterministic` membocorkan kesamaan nilai (dua record dengan NIK sama terlihat sama). Karena itu mode ini harus dipilih eksplisit per field.
+
+**Di mana enkripsi terjadi.** Runtime Arus membungkus output plugin source dan melindungi field di **operator yang sama**, sebelum record diserialisasi. Dengan begitu plaintext tidak pernah menyeberang jaringan antar-operator dan tidak pernah masuk state atau checkpoint.
+- Kode plugin source sendiri tetap melihat plaintext. Itu tidak bisa dihindari, dan karena itu hanya admin yang boleh memasang plugin (§5.7).
+- Schema port menandai field terlindungi beserta modenya, sehingga compiler dan editor tahu field itu bukan data yang bisa dibaca.
+
+**Pemeriksaan compiler.** Compiler WAJIB menolak setiap pemakaian field terlindungi selain yang diizinkan modenya, antara lain:
+- sebagai fitur di `feature_mapping` node `onnx_infer`, dan sebagai input model pemilih context (§5.9);
+- di ekspresi `map`/`filter`, kecuali cek null dan, untuk `deterministic`, cek kesamaan;
+- di evidence, provenance `features`, dan explanation (§8);
+- di sink `dataset` dan `signal_store`, kecuali sebagai ciphertext. Sink yang tidak menyebut field itu di `decrypt` menerima ciphertext apa adanya.
+
+**Turunan.** `derive` adalah satu-satunya jalan bagi node lain untuk memakai informasi dari field sensitif, mis. BIN kartu atau domain email.
+- Ekspresinya dihitung dari plaintext di operator source, lalu hasilnya menjadi field biasa.
+- Turunan ditulis eksplisit di definisi pipeline, tampil di review, dan setiap perubahannya diaudit. Membuka sebagian informasi selalu keputusan yang disengaja.
+- Turunan yang mengembalikan field utuh (mis. `substr` sepanjang nilai) ditolak compiler.
+
+**Dekripsi.**
+- Hanya sink yang menyebut field di `decrypt` yang mendekripsi, dan dekripsi terjadi di operator sink, tepat sebelum ditulis.
+- Menambah atau mengubah `decrypt` membutuhkan peran khusus (§12) dan diaudit.
+- Sink `dataset` dan `signal_store` TIDAK BOLEH memakai `decrypt`.
+
+**Kunci.**
+- Kunci diambil dari secret store lewat referensi, per source.
+- Setiap ciphertext membawa `key_id`, sehingga rotasi kunci tidak merusak data lama, termasuk data di state dan checkpoint.
+- Kunci `deterministic` dipisah dari kunci `randomized`.
+- Log, metrik, pesan error, dan uji kering editor TIDAK BOLEH memuat plaintext. Pratinjau sampel menampilkan field terlindungi sebagai tersamar.
+
+**Replay dan feedback.** Replay (§10.1) membaca ciphertext dari sumbernya dan tidak mendekripsi. Feedback yang merujuk record memakai `record_id`, bukan nilai field terlindungi.
 
 ---
 
@@ -812,6 +873,7 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 - arus-trainer berjalan terisolasi (container, tanpa akses jaringan ke data plane selain object storage & control plane).
 - Kredensial source/sink disimpan sebagai referensi secret, tidak di definisi pipeline.
 - JAR plugin connector diverifikasi hash saat dipasang dan sebelum dimuat. Hanya admin yang boleh memasang plugin (§5.7).
+- Field sensitif di data dilindungi di batas source dan hanya didekripsi di sink yang diizinkan (§5.10). Peran yang boleh menulis `decrypt` dan `derive` dipisah dari editor pipeline biasa.
 - Otorisasi control plane per peran: editor pipeline, data scientist (dataset/training/release), operator (deploy/route), viewer. Peran diberikan per domain (§9.1).
 
 ---
@@ -826,7 +888,7 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 | Upgrade pipeline | Via savepoint; state node dengan `node_id` sama dipertahankan. |
 | Latensi | Anggaran per node inference (timeout); kelas latensi per pipeline. |
 | Observabilitas | Per pipeline/node/route/release/signal: throughput, lag, latensi, error, distribusi skor, laju ACTIVE, drift fitur vs baseline, kesepakatan shadow vs active. |
-| Privasi | Minimisasi data di evidence/provenance; retensi signal store dikonfigurasi. Keputusan berdampak signifikan bagi orang tetap milik konsumen (mis. UU PDP Pasal 10). |
+| Privasi | Minimisasi data di evidence/provenance; retensi signal store dikonfigurasi. Field sensitif tidak pernah terbaca oleh node ML, state, atau dataset (§5.10). Keputusan berdampak signifikan bagi orang tetap milik konsumen (mis. UU PDP Pasal 10). |
 
 ---
 
@@ -911,3 +973,6 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - ~~Output kategori dan perubahan dispatch tanpa redeploy.~~ Diputuskan: `value_kind: category` (§4.4); pemetaan key ikut versi pipeline, model pemilih context berganti hot lewat Route.
     - Laya sebagai model pemilih context: ekspor encoder ke ONNX, kesetaraan output dengan PyTorch, dan latensi per record di CPU lewat ONNX Runtime Java belum diuji.
     - Label untuk menilai dan melatih ulang model pemilih context ("context mana yang benar"): dari mana dikumpulkan?
+15. **Perlindungan field (§5.10):**
+    - Teks bebas (deskripsi, keluhan) bisa memuat NIK atau nomor kartu di dalam kalimat. Mengenkripsi seluruh field membuat model teks (mis. Laya) tidak bisa membacanya. Perlukah redaksi pola atau detektor PII di source, dan bagaimana menangani redaksi yang terlewat?
+    - Siapa yang menandai field sensitif: pemakai per pipeline, atau katalog schema per sumber agar tidak terlupa di pipeline baru?
