@@ -18,14 +18,20 @@ import org.apache.flink.util.Collector;
  * snapshot row (verified in test-snapshot.sh). On that first WAL row this decoder sends one
  * OP_SNAPSHOT_END control record to every scorer subtask, keyed with a sentinel account that
  * hashes to that subtask. The keyed channel is FIFO, so each subtask sees the marker after all
- * of its snapshot rows. Limitation: with no WAL traffic the marker never comes.
+ * of its snapshot rows.
+ *
+ * Two triggers, whichever comes first: the first streamed insert, or the first heartbeat from the
+ * stream phase (ArusPostgresSource, --cdc-heartbeat-ms). Without heartbeats an idle table never
+ * gets a marker. Nothing here is checkpointed: after a restore the marker is sent again on the
+ * next trigger, and a second marker is harmless.
  */
 public class CdcToTransaction extends RichFlatMapFunction<String, Transaction> {
     private transient ObjectMapper json;
-    private transient long snapshot, inserts, skipped, arrival, lastSnapshotArrival;
+    private transient long snapshot, inserts, skipped, arrival, lastSnapshotArrival, heartbeats, lastSnapshotAt;
     private transient boolean streamSeen;
     private transient double throttle;   // records/s, 0 = unthrottled (test knob: stretches the snapshot)
-    private transient long nextAt, walProgressTs;
+    private transient long nextAt, walProgressTs, lastProgressSent;
+    static final long PROGRESS_EVERY_MS = 200;
     private final double throttlePerSec;
     private final int scorerParallelism, maxParallelism;
 
@@ -37,8 +43,10 @@ public class CdcToTransaction extends RichFlatMapFunction<String, Transaction> {
         this.maxParallelism = maxParallelism;
     }
 
+    private void emitSnapshotEnd(Collector<Transaction> out) { emitControl(Transaction.OP_SNAPSHOT_END, out); }
+
     /** One negative account id per scorer subtask, chosen so keyBy routes it to that subtask. */
-    private void emitSnapshotEnd(Collector<Transaction> out) {
+    private void emitControl(String op, Collector<Transaction> out) {
         boolean[] covered = new boolean[scorerParallelism];
         int left = scorerParallelism;
         for (long k = -1; left > 0; k--) {
@@ -47,8 +55,9 @@ public class CdcToTransaction extends RichFlatMapFunction<String, Transaction> {
             covered[sub] = true;
             left--;
             Transaction m = new Transaction(-1, k, 0, 0, null);
-            m.op = Transaction.OP_SNAPSHOT_END;
+            m.op = op;
             m.arrival = arrival;
+            m.walProgressTs = walProgressTs;
             out.collect(m);
         }
     }
@@ -71,6 +80,19 @@ public class CdcToTransaction extends RichFlatMapFunction<String, Transaction> {
 
     @Override
     public void flatMap(String event, Collector<Transaction> out) throws Exception {
+        if (event.startsWith(ArusPostgresSource.CONTROL_PREFIX)) {
+            heartbeats++;
+            if (!streamSeen) {
+                streamSeen = true;
+                long now = System.currentTimeMillis();
+                System.out.printf("[cdc] snapshot_end on heartbeat #%d at %d (snapshot rows=%d, last at arrival=%d,"
+                        + " %d ms after the last snapshot row) -> %d scorer subtasks%n", heartbeats, now, snapshot,
+                        lastSnapshotArrival, lastSnapshotAt == 0 ? -1 : now - lastSnapshotAt, scorerParallelism);
+                emitSnapshotEnd(out);
+            }
+            emitControl(Transaction.OP_CAUGHT_UP, out);
+            return;
+        }
         JsonNode e = json.readTree(event);
         String op = e.path("op").asText();
         if (!op.equals("r") && !op.equals("c")) {
@@ -82,13 +104,14 @@ public class CdcToTransaction extends RichFlatMapFunction<String, Transaction> {
         arrival++;
         if (op.equals("r")) {
             lastSnapshotArrival = arrival;
+            lastSnapshotAt = System.currentTimeMillis();
             if (++snapshot % 500 == 0) System.out.printf("[cdc] snapshot rows=%d%n", snapshot);
         }
         if (op.equals("c")) {
             if (!streamSeen) {
                 streamSeen = true;
-                System.out.printf("[cdc] first streamed insert at arrival=%d (last snapshot row at arrival=%d)"
-                        + " -> snapshot_end to %d scorer subtasks%n", arrival, lastSnapshotArrival, scorerParallelism);
+                System.out.printf("[cdc] snapshot_end on first streamed insert at arrival=%d (last snapshot row at"
+                        + " arrival=%d) -> %d scorer subtasks%n", arrival, lastSnapshotArrival, scorerParallelism);
                 emitSnapshotEnd(out);
             }
             if (++inserts % 500 == 0) System.out.printf("[cdc] streamed inserts=%d%n", inserts);
@@ -102,5 +125,11 @@ public class CdcToTransaction extends RichFlatMapFunction<String, Transaction> {
         if (op.equals("c")) walProgressTs = Math.max(walProgressTs, t.ts);
         t.walProgressTs = walProgressTs;
         out.collect(t);
+        // A subtask only sees progress in the records routed to it; broadcast it so every subtask
+        // knows how far the WAL has got (what a source watermark would do).
+        if (streamSeen && op.equals("c") && System.currentTimeMillis() - lastProgressSent >= PROGRESS_EVERY_MS) {
+            lastProgressSent = System.currentTimeMillis();
+            emitControl(Transaction.OP_PROGRESS, out);
+        }
     }
 }

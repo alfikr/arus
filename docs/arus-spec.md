@@ -279,10 +279,10 @@ capabilities:
   record_id: source_position     # source_position | field | generated
   event_time: { configurable: true }
   operations: [snapshot, insert, update, delete]
-  snapshot: { order: none, end_marker: false }
+  snapshot: { order: none, end_marker: true }   # end_marker: lihat di bawah
   max_record_bytes: 1048576
 monitors: [slot_lag]             # pemeriksaan di luar job (lihat Monitor)
-resources: [replication_slot, publication]   # dibuat di sistem pemakai (lihat Sumber daya eksternal)
+resources: [replication_slot, publication, heartbeat_table]   # dibuat di sistem pemakai (lihat Sumber daya eksternal)
 state_version: 3
 ```
 
@@ -291,6 +291,18 @@ state_version: 3
 - `snapshot.order: none` tanpa strategi snapshot di node stateful (Lampiran D.10). Uji spike menunjukkan snapshot Flink CDC tidak urut waktu, bahkan dengan PK yang urut waktu;
 - sink signal dengan `delivery: at_least_once` yang bukan upsert per `evaluation_id` (§5.5);
 - `parallelism` pipeline di atas `parallelism.max` connector.
+
+**`snapshot.end_marker`.** Source yang menjanjikannya WAJIB mengirim tiga hal ke setiap subtask hilir, sesuai urutan baca:
+1. **Penanda snapshot selesai**, setelah baris snapshot terakhir. Penanda tetap dikirim walau tabel tidak menerima baris baru.
+2. **Progres sumber**: posisi event time tertinggi yang sudah dibaca dari log perubahan, disiarkan ke semua subtask. Subtask tidak boleh menyimpulkannya hanya dari record yang di-route kepadanya.
+3. **Sinyal "sudah menyusul"**: pembaca log tidak punya perubahan tertunda. Semua perubahan yang di-commit sebelumnya sudah dikirim.
+
+Ketiganya WAJIB bisa diturunkan ulang setelah restore, sehingga tidak bergantung pada state yang di-checkpoint. Setelah restore di tengah snapshot, penanda dikirim lagi saat snapshot ulang selesai. Runtime Arus menyampaikan progres dan "sudah menyusul" sebagai watermark Flink (dengan idleness). Penanda adalah record kontrol per subtask.
+- Implementasi Postgres di atas Flink CDC: heartbeat Debezium yang terbaca di split stream menjadi penanda dan sinyal "sudah menyusul". Flink CDC membuang heartbeat itu, sehingga plugin meng-override emitter-nya.
+- Debezium baru mengirim heartbeat setelah ada pesan WAL sejak streaming dimulai. Karena itu plugin melakukan upsert berkala ke tabel heartbeat (resource `heartbeat_table`) yang ada di publication tetapi tidak ditangkap.
+- `pg_logical_emit_message` TIDAK BOLEH dipakai untuk itu: pesan tanpa tabel di jendela backfill chunk membuat Flink CDC 3.4 gagal (NPE).
+- Akibatnya, `end_marker: true` di Postgres membutuhkan izin tulis ke satu tabel kecil di database sumber. `probe` WAJIB memeriksanya.
+- Hasil uji spike ada di Lampiran D.10.
 
 Capability sink: `delivery: exactly_once | idempotent_upsert | at_least_once`, `upsert_key`, `operations: [upsert, delete]`, `schema_evolution: none | add_column`. Pemakaiannya untuk replikasi diatur di §5.8.
 
@@ -334,9 +346,10 @@ Capability sink: `delivery: exactly_once | idempotent_upsert | at_least_once`, `
 - checkpoint lalu kill -9 lalu restore: tanpa record hilang, tanpa duplikat di luar jendela replay, dan `record_id` yang diputar ulang identik;
 - capability yang dijanjikan terpenuhi (mis. `ordering: per_key` diuji dengan banyak key dan parallelism > 1);
 - `validate` menolak konfigurasi salah, `probe` gagal dengan pesan yang jelas saat prasyarat tidak ada;
-- tidak ada secret di log atau metrik.
+- tidak ada secret di log atau metrik;
+- untuk `snapshot.end_marker: true`: penanda datang di tabel tanpa baris baru, dan kill -9 di tengah snapshot lalu restore tetap menghasilkan setiap baris tepat sekali, berurutan per subject.
 
-Spike fraud-onnx adalah bentuk awal test kit ini (`test-restore.sh`, `test-cdc.sh`, `test-snapshot.sh`).
+Spike fraud-onnx adalah bentuk awal test kit ini (`test-restore.sh`, `test-cdc.sh`, `test-snapshot.sh`, `test-snapshot-end.sh`).
 
 **Kepercayaan.** Plugin berjalan di JVM yang sama dengan job dan tidak bisa dikurung secara teknis di sana. Karena itu hanya admin deployment yang boleh memasang plugin, dan setiap pemasangan diaudit. Pemakai pipeline memilih dari plugin yang sudah terpasang.
 
@@ -1003,8 +1016,8 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - Penanda di spike dikirim decoder saat baris WAL pertama datang, sebagai record kontrol ber-key sentinel ke tiap subtask. Channel keyed yang FIFO menjamin penanda datang setelah semua baris snapshot milik subtask itu.
 
     Keputusan lanjutan dan sisa pekerjaannya:
-    - **Penanda yang andal.** Penanda dari baris WAL pertama tidak pernah datang pada tabel tanpa insert baru. Plugin connector perlu capability `snapshot.end_marker` (§5.7), mis. lewat heartbeat atau watermark dari source.
-    - **Restore di tengah snapshot.** Status penanda dan progres WAL harus ikut di-checkpoint.
+    - ~~**Penanda yang andal.**~~ **Terbukti di spike** (`test-snapshot-end.sh`), kontraknya di §5.7 `snapshot.end_marker`. Tanpa penanda, tabel idle melepas 0 dari 6000 baris. Dengan heartbeat fase stream dan tabel heartbeat, 6000 dari 6000 dilepas, dan penanda datang 1,57 dtk setelah baris snapshot terakhir.
+    - ~~**Restore di tengah snapshot.**~~ **Terbukti di spike**, tanpa checkpoint status penanda. Kill -9 di tengah snapshot lalu restore menghasilkan 7000 dari 7000 baris (dengan insert selama snapshot dan selama job mati) dan 6000 dari 6000 (tabel idle), tanpa duplikat, tanpa yang hilang, dan tanpa record tidak berurutan dalam 3 run berturut-turut. Uji ini menemukan bahwa progres WAL harus disiarkan ke semua subtask. Bila tidak, subtask yang belum menerima baris WAL setelah restore menganggap sumber idle dan melepas terlalu dini (§5.7 butir 2).
     - ~~**Batas memori.**~~ Diputuskan (§5.4): batas per subject. Saat penuh, record tertua dilepas dengan `history = partial`, dan job tidak gagal.
     - **Asumsi urutan.** Progres WAL mengandaikan urutan commit mengikuti event time. Bila tidak, perlu *allowed lateness*.
     - ~~**Konfigurasi.**~~ Diputuskan (§5.4): `snapshot.mode: score | eventtime` per node `onnx_infer`, wajib eksplisit untuk node dengan fitur riwayat. Kolom event time wajib dideklarasikan di source.
@@ -1012,7 +1025,7 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - Perlukah connector Flink SQL yang sudah ada (via Table API) bisa dibungkus tanpa menulis kode, cukup descriptor + JAR aslinya? Bentrok dependensi membuat ini berisiko.
     - ~~Classloader terpisah per plugin, atau cukup *shading*?~~ Diputuskan: *shading* wajib, satu classloader per job (§5.7). Classloader per plugin baru dipertimbangkan bila connector penting terbukti tidak bisa di-shade.
     - Kapan plugin node transform dibuka, dan apakah memakai SPI yang sama?
-    - Format penanda "snapshot selesai" di SPI (`snapshot.end_marker`), yang dibutuhkan Lampiran D.10 tetapi tidak disediakan Flink CDC.
+    - ~~Format penanda "snapshot selesai" di SPI.~~ Semantiknya ditetapkan di §5.7: penanda per subtask, progres dan "sudah menyusul" sebagai watermark. Bentuk Java-nya di Arus SPI masih perlu ditulis.
 12. **Replikasi (§5.8):**
     - Snapshot awal ke tujuan lewat upsert JDBC baris per baris bisa lambat untuk tabel besar. Perlukah mode muat massal (mis. `COPY`/`LOAD DATA`) khusus fase snapshot?
     - Perlukah pemeriksaan konsistensi sumber–tujuan (jumlah baris atau checksum per rentang key) sebagai fitur bawaan?

@@ -36,6 +36,7 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
  *       [--pg-password arus] [--pg-slot arus_spike]
  *       [--cdc-split-size 8096] [--cdc-throttle 0] [--snapshot-mode score|bootstrap|eventtime]
  *       [--snapshot-cutoff-ts EPOCH_MS]  (eventtime: rows older than this only fill state)
+ *       [--cdc-heartbeat-ms MS] [--cdc-wal-ping table|message|none]  (snapshot end marker, ArusPostgresSource)
  */
 public class FraudOnnxJob {
     public static void main(String[] args) throws Exception {
@@ -93,7 +94,10 @@ public class FraudOnnxJob {
                                 .decodingPluginName("pgoutput")
                                 .splitSize(p.getInt("cdc-split-size", 8096))   // rows per snapshot chunk
                                 .deserializer(new JsonDebeziumDeserializationSchema())
+                                .heartbeatInterval(java.time.Duration.ofMillis(Math.max(1, p.getLong("cdc-heartbeat-ms", 30_000))))
                                 .build();
+                // --cdc-heartbeat-ms N: forward stream-phase heartbeats as the snapshot end marker.
+                if (p.has("cdc-heartbeat-ms")) cdc = new ArusPostgresSource(cdc, p.getLong("cdc-heartbeat-ms"), p.get("cdc-wal-ping", "table"));
                 yield env.fromSource(cdc, WatermarkStrategy.noWatermarks(), "cdc-transactions")
                         .setParallelism(1)   // one WAL reader: commit order = per-account order
                         .uid("src-cdc")

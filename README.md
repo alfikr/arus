@@ -2,6 +2,10 @@
 
 Engine stream ETL berbasis Flink dengan siklus hidup ML bawaan (dataset → training → assessment → release → route) dan inference ONNX yang menerbitkan universal signals (skor, evidence, provenance).
 
+![Alur Arus: control plane dan data plane satu job Flink](docs/arus-flow.gif)
+
+Record mengalir dari source lewat `protect` (field sensitif dienkripsi), validasi, dan `context_dispatch` ke `onnx_infer` per context, lalu `signal_merge` ke sink. Route mengganti release model saat job berjalan. Sink dataset dan feedback menjadi bahan training ulang. Gambar dibuat ulang dengan `python3 docs/tools/flow_gif.py`.
+
 - Spesifikasi: [docs/arus-spec.md](docs/arus-spec.md)
 - Riwayat: [docs/archive/gde-spec-v1.md](docs/archive/gde-spec-v1.md) (Generic Decision Engine, konsep pendahulu)
 
@@ -11,4 +15,5 @@ Komponen yang direncanakan:
 - `arus-trainer`: worker Python (sklearn → ONNX)
 
 Spike:
-- [spike/fraud-onnx](spike/fraud-onnx/README.md): tutorial fraud detection Flink + ONNX Runtime + Route via Kafka yang diganti tanpa restart, checkpoint/restore, dan source CDC PostgreSQL
+- [spike/fraud-onnx](spike/fraud-onnx/README.md): tutorial fraud detection Flink + ONNX Runtime + Route via Kafka yang diganti tanpa restart, checkpoint/restore, dan source CDC PostgreSQL, termasuk urutan snapshot, penanda snapshot selesai, dan restore di tengah snapshot
+- [spike/sql-expr](spike/sql-expr/README.md): evaluator ekspresi SQL (Calcite) di operator DataStream, setara dengan Flink SQL

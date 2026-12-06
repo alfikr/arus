@@ -17,6 +17,7 @@ Kafka arus.route.changed (compacted) ────┘ broadcast
 ./test-restore.sh   # kill -9 + restore dari checkpoint (datagen)
 ./test-cdc.sh       # source CDC PostgreSQL + kill -9 + restore
 ./test-snapshot.sh  # urutan per akun saat snapshot CDC banyak chunk + insert di tengahnya
+./test-snapshot-end.sh  # penanda snapshot selesai di tabel idle + kill -9 di tengah snapshot
 docker compose down # matikan Kafka dan Postgres spike
 ```
 
@@ -47,6 +48,8 @@ Prasyarat: Java 17+ (diuji 21), Maven, Docker + Compose, `uv` (Python 3.12 diund
 | `docker-compose.yml`, `lib.sh` | Infra spike dan helper skrip. |
 | `test-restore.sh`, `test-cdc.sh`, `analyze_restore.py` | Uji restore dan CDC, beserta pemeriksaannya. |
 | `test-snapshot.sh`, `analyze_snapshot.py` | Uji urutan snapshot CDC (Lampiran D.10 spec). |
+| `test-snapshot-end.sh`, `analyze_snapshot_end.py` | Uji penanda snapshot selesai dan restore di tengah snapshot. |
+| `runtime/.../ArusPostgresSource.java` | Bentuk awal capability `snapshot.end_marker` plugin cdc-postgres: heartbeat fase stream diteruskan sebagai record kontrol, dengan tulisan kecil ke WAL supaya heartbeat tetap jalan di tabel idle. |
 | `runtime/.../TransactionGenerator.java` | Transaksi sintetis + pola fraud: "kecil lalu besar" di akun baru, dan outlier besar. |
 | `analyze.py` | Ringkasan per revisi route: recall, FPR, shadow, latensi. |
 
@@ -123,6 +126,17 @@ Ringkasnya:
     - Karena itu `op=r` tidak berarti "data lama". Mode bootstrap yang memilah berdasarkan `op` membuang signal untuk 57% transaksi live di uji ini.
     - Pemilahan harus berdasarkan event time terhadap waktu mulai snapshot, dan baris per subject harus diurutkan ulang menurut event time sebelum dinilai. Mode `eventtime` membuktikannya: riwayat belum lengkap 0, tidak berurutan 0, semua D dinilai, FPR D 0.010. Harganya latensi selama snapshot berlangsung.
 11. **Bug state ditemukan oleh uji ini:** record yang datang tidak berurutan tetap menimpa `lastAmount`, sehingga state berisi transaksi yang bukan terbaru. Sekarang state (jumlah dan waktu) hanya maju untuk record yang berurutan.
+12. **Penanda snapshot selesai bisa diandalkan, tetapi Flink CDC tidak menyediakannya.** Plugin harus menambahkannya sendiri. Lihat uji penanda di bawah. Akibatnya untuk desain:
+    - Heartbeat Debezium yang terbaca di split stream berarti semua split snapshot selesai. Flink CDC 3.4 membaca heartbeat itu tetapi membuangnya di `IncrementalSourceRecordEmitter`. `createRecordEmitter` bisa di-override, sehingga plugin bisa meneruskannya sebagai record kontrol.
+    - Heartbeat **tidak** dikirim di tabel idle. Debezium baru mengirim heartbeat setelah ada setidaknya satu pesan WAL sejak streaming dimulai (`hasCompletelyProcessedPosition`). Plugin perlu tulisan kecil ke WAL secara berkala. Cara yang lazim di Debezium adalah tabel heartbeat yang ada di publication tetapi tidak ditangkap.
+    - `pg_logical_emit_message` **tidak aman** sebagai tulisan WAL itu. Pesan yang jatuh di jendela backfill sebuah chunk tidak punya tabel, dan Flink CDC 3.4 gagal dengan NPE (`ChunkUtils.getSplitColumn` lewat `isChangeRecordInChunkRange`). Ini terjadi 1 kali dari 7 run: race yang jarang, tetapi membuat job restart.
+    - Penanda tidak perlu di-checkpoint. Setelah restore, penanda diturunkan lagi dari heartbeat atau insert berikutnya, dan record yang ditahan (keyed state) menunggu penanda itu.
+13. **Progres WAL harus disiarkan ke semua subtask, seperti watermark.** Uji restore menemukan bug: satu subtask hanya melihat progres dari record yang di-route kepadanya, dan jam idle-nya mulai di `open()`. Setelah restore, snapshot dibaca ulang ±12 dtk tanpa progres WAL. Saat penanda datang, subtask yang belum menerima `op=c` langsung dianggap idle dan melepas semuanya, sehingga 1 transaksi dinilai sebelum transaksi lebih lama dari akun yang sama (1 dari 3 run). Perbaikannya:
+    - decoder mengirim record kontrol `progress` ke tiap subtask (paling sering tiap 200 ms);
+    - heartbeat diteruskan sebagai `caught_up` (WAL sudah menyusul), sehingga record yang ditahan sebelum sinyal itu boleh dilepas;
+    - jam idle 2 dtk baru dimulai saat penanda datang, dan tinggal menjadi cadangan.
+
+    Di runtime Arus, progres dan "sudah menyusul" sebaiknya menjadi **watermark Flink** dari source, ditambah idleness, bukan record kontrol buatan sendiri.
 
 ## Uji urutan snapshot (`test-snapshot.sh`)
 
@@ -137,10 +151,11 @@ Baris 0..5999 ada sebelum job jalan (snapshot, chunk 250 baris → 24 chunk). Ba
 | D yang dinilai tidak berurutan (`out_of_order`) | 809 | 573 | 579 | **0** |
 | FPR D | 0.024 | 0.014 | 0.007 (hanya 425 dinilai) | **0.010** (setara assessment v2: 0.0086) |
 | D yang **tidak dinilai** | 0 | 0 | 574 | **0** |
-| D ditahan sebelum dinilai | – | – | – | p50 5,4 dtk, p95 19 dtk, maks 22,8 dtk |
+| D ditahan sebelum dinilai | – | – | – | p50 3,8 dtk, p95 15 dtk, maks 18,4 dtk² |
 | Duplikat / hilang | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 
 ¹ Ada transaksi lebih lama dari akun yang sama yang diproses **setelahnya**.
+² Setelah progres WAL disiarkan dan sinyal `caught_up` ditambahkan (temuan 13). Sebelumnya p50 5,4 dtk, p95 19 dtk, maks 22,8 dtk.
 
 Yang terlihat:
 - **Di dalam satu chunk, urutan baris acak** (kelompok kecil terbalik, mis. 61, 60, …, 54, 69, 68, …), walau chunk dibaca berurutan. Ini bukan urutan PK. Dugaan: Flink CDC menormalkan perubahan selama chunk dibaca lewat map per PK, sehingga urutan keluarnya urutan map. Belum diverifikasi di kode Flink CDC. Jumlahnya juga berubah antar-run (3113 lalu 1554 baris pada varian PK urut).
@@ -149,17 +164,34 @@ Yang terlihat:
 - Bootstrap per `op` menurunkan FPR D, tetapi 574 transaksi live tidak dinilai. Jadi pemilahan per `op` salah.
 
 **Bootstrap per event time** (`--snapshot-mode eventtime`) menyelesaikan masalah urutan:
-1. **Penanda snapshot selesai.** Decoder (parallelism 1) mengirim record kontrol `snapshot_end` saat baris WAL pertama datang, satu per subtask scorer. Record itu memakai akun sentinel (negatif) yang di-hash ke subtask tersebut. Channel keyed bersifat FIFO, sehingga tiap subtask menerima penanda setelah semua baris snapshot miliknya.
+1. **Penanda snapshot selesai.** Decoder (parallelism 1) mengirim record kontrol `snapshot_end` saat baris WAL pertama datang, atau saat heartbeat fase stream pertama datang (`--cdc-heartbeat-ms`, lihat uji penanda), satu per subtask scorer. Record itu memakai akun sentinel (negatif) yang di-hash ke subtask tersebut. Channel keyed bersifat FIFO, sehingga tiap subtask menerima penanda setelah semua baris snapshot miliknya.
 2. **Ditahan per akun.** Selama snapshot, semua record ditahan di keyed `ListState`.
-3. **Dilepas berurutan.** Setelah penanda datang, record tiap akun diurutkan menurut event time, lalu dilepas sampai batas *progres WAL*: event time tertinggi insert WAL yang sudah dikirim decoder, dibawa in-band di setiap record. Dengan begitu, baris D yang terbaca snapshot tidak mendahului baris D lebih lama yang masih antre di WAL.
+3. **Dilepas berurutan.** Setelah penanda datang, record tiap akun diurutkan menurut event time, lalu dilepas sampai batas *progres WAL*: event time tertinggi insert WAL yang sudah dikirim decoder. Progres ini dibawa di setiap record dan disiarkan ke semua subtask lewat record kontrol `progress`. Dengan begitu, baris D yang terbaca snapshot tidak mendahului baris D lebih lama yang masih antre di WAL.
 4. **Pemilahan per event time, bukan per `op`.** Baris yang lebih lama dari cutoff (waktu mulai snapshot; di spike: `max(ts)` sebelum job jalan, karena jam datanya sintetis) hanya mengisi state. Baris yang lebih baru dinilai, apa pun `op`-nya.
-5. **Pelepasan saat idle.** Bila progres WAL berhenti selama 2 dtk, sisa record dilepas. Di run ini pelepasan idle tidak diperlukan, karena insert terakhir datang lewat WAL.
+5. **Pelepasan saat WAL sudah menyusul.** Heartbeat fase stream diteruskan sebagai `caught_up`; record yang ditahan sebelum sinyal itu dilepas. Cadangannya: bila progres WAL berhenti 2 dtk sejak penanda, sisa record dilepas.
 
-Harga yang dibayar adalah **latensi**: D ditahan sampai snapshot selesai dan WAL menyusul (maks 22,8 dtk di sini, hampir selama snapshot). Batasannya:
-- penanda tidak pernah datang bila tidak ada insert setelah snapshot;
-- flag `snapshotDone` dan progres WAL belum di-checkpoint, sehingga restore di tengah snapshot belum ditangani;
+Harga yang dibayar adalah **latensi**: D ditahan sampai snapshot selesai dan WAL menyusul (maks 18,4 dtk di sini, hampir selama snapshot). Batasannya:
+- ~~penanda tidak pernah datang bila tidak ada insert setelah snapshot~~: diselesaikan dengan heartbeat (uji penanda di bawah);
+- ~~restore di tengah snapshot belum ditangani~~: terbukti di uji penanda di bawah;
 - progres WAL mengandaikan urutan commit mengikuti event time;
-- buffer tidak dibatasi.
+- batas buffer sudah diputuskan di spec (§5.4) tetapi belum diimplementasikan di spike.
+
+## Uji penanda snapshot selesai dan restore di tengah snapshot (`test-snapshot-end.sh`)
+
+Semua varian memakai mode `eventtime`, 6000 baris dengan PK acak, chunk 250 baris, dan cutoff = waktu sebelum job jalan. Semua baris yang sudah ada hanya mengisi state. Heartbeat tiap 1 dtk, ditambah upsert ke tabel `arus_heartbeat` tiap 1 dtk.
+
+| Varian | Isi | Hasil |
+|---|---|---|
+| `idle-nomarker` | tabel idle, penanda hanya dari insert WAL pertama (perilaku lama) | **0 / 6000** dilepas. Penanda tidak pernah datang. |
+| `idle-heartbeat` | tabel idle, penanda dari heartbeat, tulisan WAL lewat tabel `arus_heartbeat` | **6000 / 6000**. Penanda datang **1,57 dtk** setelah baris snapshot terakhir (4 run terukur: 1570–1573 ms). |
+| `idle-message` | idem, tulisan WAL lewat `pg_logical_emit_message` | 6000 / 6000, tetapi 1 dari 7 run gagal dengan NPE di backfill chunk lalu restart (temuan 12) |
+| `restore` | 1000 insert selama snapshot; *kill -9* job A di 3000 baris snapshot; insert berlanjut selama job mati; job B di-restore dari checkpoint terakhir A | **7000 / 7000**, duplikat 0, hilang 0, riwayat belum lengkap 0, tidak berurutan 0 (3 run berturut-turut setelah temuan 13) |
+| `restore-idle` | *kill -9* di tengah snapshot tanpa insert sama sekali, sehingga penanda setelah restore hanya bisa datang dari heartbeat | **6000 / 6000**, duplikat 0, hilang 0. Job B membaca ulang ±3000 baris; sisanya berasal dari keyed state di checkpoint. Penanda datang lewat heartbeat 1,56 dtk setelah baris terakhir. |
+
+Yang terlihat:
+- **Restore di tengah snapshot cocok dengan model Flink CDC.** Split yang sudah selesai saat checkpoint tidak dibaca ulang. Barisnya sudah aman di keyed state (`held`). Split yang belum selesai dibaca ulang. Insert yang terjadi saat job mati datang lewat snapshot ulang (`op=r`) atau WAL (`op=c`), dan tetap diurutkan menurut event time.
+- **Job A tidak mengeluarkan apa pun** (semua record ditahan sampai penanda), sehingga tidak ada output yang perlu ditarik setelah restore.
+- Sekali terjadi restart tak terencana karena NPE di atas (`idle-message`, run pertama), dan hasilnya tetap 6000/6000. Itu restore di tengah snapshot yang tidak disengaja.
 
 ## Uji checkpoint/restore (`test-restore.sh`)
 
@@ -205,8 +237,9 @@ Untuk menjalankannya perlu tiga dependensi tambahan: `flink-connector-base`, `fl
 
 - Release dibaca dari folder lokal, bukan object storage.
 - Restore diuji dari *retained checkpoint* di MiniCluster lokal (satu JVM), belum dari savepoint dengan perubahan job atau di cluster sungguhan. Perubahan parallelism saat restore belum diuji.
-- `test-cdc.sh` memakai snapshot satu chunk. Snapshot banyak chunk diuji di `test-snapshot.sh` (temuan 10), tetapi tanpa restore di tengah snapshot.
-- Penanda "snapshot selesai" di spike diturunkan dari baris WAL pertama. Flink CDC tidak mengirim penanda eksplisit, sehingga tabel tanpa insert baru setelah snapshot tidak pernah melepas record yang ditahan, kecuali lewat pelepasan idle (yang baru jalan setelah penanda datang).
+- `test-cdc.sh` memakai snapshot satu chunk. Snapshot banyak chunk diuji di `test-snapshot.sh` (temuan 10), dan restore di tengah snapshot di `test-snapshot-end.sh` (temuan 12–13).
+- `ArusPostgresSource` membaca field internal Flink CDC lewat reflection, dan record kontrolnya berupa string JSON. Plugin sungguhan perlu `ArusRecord` sendiri dan uji terhadap setiap versi Flink CDC.
+- Source CDC selalu parallelism 1. Penanda dengan beberapa reader snapshot belum diuji.
 - Canary dan aturan pencocokan field belum diimplementasikan.
 - Hasil di-`print()`, bukan ke sink Kafka atau signal store.
 - Data sintetis, dan pola fraud-nya sengaja mudah dideteksi. Angka recall bukan klaim kualitas model.

@@ -88,9 +88,10 @@ public class OnnxScorer extends KeyedBroadcastProcessFunction<Long, Transaction,
     private transient ValueState<Long> lastTs;
     private transient ListState<Transaction> held;     // eventtime mode: records waiting for release
     private transient ValueState<Long> releaseTimer;
-    // Per subtask (eventtime mode). Not checkpointed: restore during a snapshot is not handled.
+    // Per subtask (eventtime mode). Not checkpointed on purpose: after a restore the decoder sends
+    // snapshot_end again on its next trigger, and held records (keyed state) wait for it.
     private transient boolean snapshotDone;
-    private transient long walProgressTs, lastProgressAt;
+    private transient long walProgressTs, lastProgressAt, caughtUpAt;
     private transient OrtEnvironment env;
     private transient ObjectMapper json;
     private transient ExecutorService loader;
@@ -355,8 +356,19 @@ public class OnnxScorer extends KeyedBroadcastProcessFunction<Long, Transaction,
     public void processElement(Transaction t, ReadOnlyContext ctx, Collector<String> out) throws Exception {
         if (Transaction.OP_SNAPSHOT_END.equals(t.op)) {
             snapshotDone = true;
+            // The idle clock starts at the marker, not at open(): during a (re-read) snapshot the
+            // WAL makes no progress, and that must not count as idle.
+            lastProgressAt = System.currentTimeMillis();
             System.out.printf("[snapshot] subtask=%d snapshot_end received (arrival=%d)%n", subtask(), t.arrival);
             return;
+        }
+        if (Transaction.OP_PROGRESS.equals(t.op) || Transaction.OP_CAUGHT_UP.equals(t.op)) {
+            if (t.walProgressTs > walProgressTs) {
+                walProgressTs = t.walProgressTs;
+                lastProgressAt = System.currentTimeMillis();
+            }
+            if (Transaction.OP_CAUGHT_UP.equals(t.op)) caughtUpAt = System.currentTimeMillis();
+            return;   // keyed by a sentinel: other subjects release on their own timers
         }
         if (!"eventtime".equals(snapshotMode)) {
             evaluate(t, ctx, out, "bootstrap".equals(snapshotMode) && "r".equals(t.op));
@@ -389,7 +401,9 @@ public class OnnxScorer extends KeyedBroadcastProcessFunction<Long, Transaction,
             for (; i < rows.size(); i++) {
                 Transaction t = rows.get(i);
                 boolean history = t.ts < snapshotCutoffTs;
-                if (!history && !idle && t.ts > walProgressTs) break;
+                // caught up after this record was held: every earlier WAL row has been delivered
+                boolean caughtUp = caughtUpAt > t.heldAt;
+                if (!history && !idle && !caughtUp && t.ts > walProgressTs) break;
                 evaluate(t, ctx, out, history);
             }
             rows = rows.subList(i, rows.size());

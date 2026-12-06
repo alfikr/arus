@@ -18,6 +18,11 @@ public class Transaction {
 
     /** Control record, not a transaction: the snapshot is over (one per scorer subtask). */
     public static final String OP_SNAPSHOT_END = "snapshot_end";
+    /** Control record: WAL progress (walProgressTs), sent to every scorer subtask like a watermark. */
+    public static final String OP_PROGRESS = "progress";
+    /** Control record: a stream-phase heartbeat, i.e. the WAL reader had nothing pending. Every WAL
+     *  row committed before it has been delivered ahead of it (FIFO per channel). */
+    public static final String OP_CAUGHT_UP = "caught_up";
 
     public Transaction() {}
 
