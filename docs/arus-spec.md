@@ -174,6 +174,14 @@ Signal ber-`value_kind: category` menyatakan **kelas** record, mis. kategori mer
 - **semantiknya dipatok ke Flink SQL**: ekspresi yang sama di `map`/`filter` dan di node `sql` WAJIB memberi hasil yang sama, termasuk pembulatan, overflow, dan NULL. Fungsi yang diizinkan berupa daftar eksplisit, dan setiap fungsi baru masuk hanya bila lolos uji kesetaraan terhadap Flink SQL. Contohnya `CAST(.. AS DECIMAL(p, s))`, yang membulatkan HALF_UP dan menghasilkan NULL bila melebihi `p` digit, sehingga tipe hasilnya nullable;
 - aturan Route (§7.4) tetap memakai operator sederhananya sendiri (`eq`, `in`, `prefix`, `range`).
 
+**Error runtime di ekspresi.** Contohnya pembagian dengan nol, cast string yang tidak valid, dan overflow. Error seperti ini **tidak menggagalkan job**:
+- hasil ekspresi menjadi NULL dan record tetap diteruskan;
+- record mendapat signal `INVALID` dengan evidence berisi `node_id`, ekspresi, dan jenis error, mis. `{"expression": "amount / qty", "error": "DIVISION_BY_ZERO"}`;
+- di `filter`, ekspresi yang error dianggap tidak lolos, dan record dikirim ke port `rejected` bila port itu tersambung;
+- jumlahnya dihitung di metrik `expression_errors_total{node_id, error}`.
+
+Ini **pengecualian resmi** dari kesetaraan dengan Flink SQL: node `sql` mengikuti Flink dan bisa menggagalkan job pada error yang sama. Editor WAJIB menyebut perbedaan ini saat ekspresi dipindah antara `map`/`filter` dan node `sql`.
+
 Source dan sink adalah plugin connector (§5.7), termasuk yang bawaan. Node jenis lain ditambahkan sebagai plugin dengan pola yang sama: descriptor (config schema, port, schema I/O), implementasi operator Flink, dan validator konfigurasi (Lampiran D.11).
 
 ### 5.3 Node signal bawaan
@@ -194,6 +202,23 @@ Node signal bawaan BOLEH dikonfigurasi untuk meneruskan record (dengan signal te
 - Gagal/timeout → signal `NOT_EVALUATED`, record tetap diteruskan (degradasi, §13).
 - Fitur stateful (mis. selisih dengan transaksi sebelumnya per subject) mengandaikan urutan event per subject. Source WAJIB dipartisi per `subject_key` (mis. key topik Kafka), atau node WAJIB menangani record yang datang tidak berurutan: event time state tidak boleh mundur, dan record itu ditandai di provenance. Spike fraud-onnx: source yang dibaca paralel tanpa partisi per akun membuat separuh record punya jeda waktu negatif atau berjam-jam.
 - Output record = record asli + lampiran `arus.evaluation` (kontrak §8), atau hanya signal ke port terpisah (konfigurasi).
+
+**Snapshot.** Strategi untuk baris yang dibaca snapshot source dipilih **per node** `onnx_infer`, bukan per source. Node lain di pipeline yang sama (mis. replikasi, §5.8) tidak ikut menahan record.
+
+```yaml
+- id: score_fraud
+  type: onnx_infer
+  route: fraud-route
+  subject_key: account_id
+  snapshot:
+    mode: eventtime                  # score | eventtime
+    buffer: { max_records_per_subject: 10000 }
+```
+- `score` menilai baris snapshot apa adanya, sesuai urutan datangnya. Mode ini cocok untuk model tanpa fitur riwayat.
+- `eventtime` menahan record per subject sampai snapshot selesai, mengurutkannya menurut event time, lalu melepasnya sampai progres WAL. Baris yang lebih lama dari waktu mulai snapshot hanya mengisi state; yang lebih baru dinilai, apa pun `op`-nya. Dasar keputusan ini ada di Lampiran D.10.
+- `eventtime` mensyaratkan kolom event time yang dideklarasikan di source (`event_time`, §5.7) dan connector yang menjanjikan `snapshot.end_marker`. Compiler menolak bila salah satunya tidak ada.
+- Node dengan fitur riwayat di belakang source yang membaca snapshot WAJIB menyebut `snapshot.mode` secara eksplisit; tidak ada nilai bawaan. Memilih `score` diizinkan, tetapi editor memperingatkan bahwa riwayat subject bisa tidak urut (§5.7).
+- **Buffer penuh.** Bila buffer satu subject mencapai `max_records_per_subject`, record tertua di buffer itu dilepas tanpa menunggu penanda: diurutkan di dalam buffer lalu dinilai, dengan provenance `subject_state.history = partial` (§8.5). Job tidak gagal. Kejadian ini dihitung di metrik `snapshot_buffer_overflow_total{node_id}`.
 
 `signal_merge`: menggabungkan signal dari beberapa node atas `record_id` yang sama menjadi satu Evaluation Result dengan summary. Strategi per signal type: `max` (bawaan), `weighted_mean`, `priority`, `any_active`/`all_active` (boolean). Registry WAJIB menolak penggabungan `probability` dengan `score` tanpa kalibrasi. Di belakang `context_dispatch`, daftar signal yang diharapkan mengikuti context yang terpilih (§5.9). Strategi penggabungan tidak berlaku untuk signal `category`: signal itu diteruskan apa adanya, dan dua node yang menerbitkan type kategori yang sama atas satu record ditolak compiler.
 
@@ -446,7 +471,7 @@ source:
   connector: arus.cdc-postgres@1.2.0
   protect:
     key: secret://arus/pii-key            # referensi secret store; tidak pernah di definisi pipeline
-    fields:
+    fields:                               # tambahan atas tanda dari katalog schema sumber
       card_number: { mode: randomized }    # bawaan
       nik:         { mode: deterministic }
       password:    { mode: drop }
@@ -470,6 +495,12 @@ sink:
 **Di mana enkripsi terjadi.** Runtime Arus membungkus output plugin source dan melindungi field di **operator yang sama**, sebelum record diserialisasi. Dengan begitu plaintext tidak pernah menyeberang jaringan antar-operator dan tidak pernah masuk state atau checkpoint.
 - Kode plugin source sendiri tetap melihat plaintext. Itu tidak bisa dihindari, dan karena itu hanya admin yang boleh memasang plugin (§5.7).
 - Schema port menandai field terlindungi beserta modenya, sehingga compiler dan editor tahu field itu bukan data yang bisa dibaca.
+
+**Siapa yang menandai.** Field sensitif ditandai di **katalog schema per sumber** (tabel atau topik) yang dikelola control plane, bukan per pipeline. Dengan begitu tidak ada pipeline baru yang lupa menandainya.
+- Setiap pipeline yang membaca sumber itu mewarisi tanda dan modenya.
+- `protect.fields` di pipeline hanya boleh **menambah** field atau **memperketat** mode (`deterministic` → `randomized` → `drop`). Menghapus tanda atau melonggarkan mode di pipeline ditolak compiler.
+- Mengubah tanda di katalog membutuhkan peran khusus (§12) dan diaudit, seperti `decrypt`.
+- Kolom baru yang muncul dari perubahan schema sumber dan belum ditinjau di katalog ditandai `unreviewed`. Editor memperingatkan sampai kolom itu ditinjau.
 
 **Pemeriksaan compiler.** Compiler WAJIB menolak setiap pemakaian field terlindungi selain yang diizinkan modenya, antara lain:
 - sebagai fitur di `feature_mapping` node `onnx_infer`, dan sebagai input model pemilih context (§5.9);
@@ -716,7 +747,7 @@ Signal kategori (§4.4) memakai field `class`/`classes` dan `probabilities` seba
 }
 ```
 - `features` = nilai fitur yang **benar-benar** masuk ke model (termasuk hasil `window_aggregate`). Ini WAJIB disimpan (minimal di signal store) agar evaluasi dapat direproduksi walau state jendela waktu sudah berubah.
-- `subject_state` mencatat apakah fitur stateful berasal dari riwayat atau dari aturan cold-start release, sehingga signal pada subject baru bisa dibedakan saat review.
+- `subject_state` mencatat apakah fitur stateful berasal dari riwayat atau dari aturan cold-start release, sehingga signal pada subject baru bisa dibedakan saat review. Nilai `history`: `warm` (riwayat lengkap), `cold` (belum ada riwayat, memakai aturan cold-start), `partial` (riwayat mungkin tidak urut atau belum lengkap, mis. buffer snapshot penuh, §5.4).
 - Hasil shadow tidak tampil di `signals`.
 - `dispatch` hanya ada bila record melewati `context_dispatch` (§5.9). `method: key` mencatat nilai key. `method: model` mencatat route revision dan release model pemilih context beserta signal kategorinya (`probabilities`, `prediction_set`, `abstain`), sehingga bisa dilacak kenapa sebuah record tidak dinilai oleh context tertentu.
 
@@ -971,12 +1002,12 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - Harganya latensi: D ditahan sampai snapshot selesai dan WAL menyusul (p50 5,4 dtk, maks 22,8 dtk untuk snapshot ±20 dtk).
     - Penanda di spike dikirim decoder saat baris WAL pertama datang, sebagai record kontrol ber-key sentinel ke tiap subtask. Channel keyed yang FIFO menjamin penanda datang setelah semua baris snapshot milik subtask itu.
 
-    Sebelum masuk normatif (§5.4/§5.6), masih perlu diputuskan:
+    Keputusan lanjutan dan sisa pekerjaannya:
     - **Penanda yang andal.** Penanda dari baris WAL pertama tidak pernah datang pada tabel tanpa insert baru. Plugin connector perlu capability `snapshot.end_marker` (§5.7), mis. lewat heartbeat atau watermark dari source.
     - **Restore di tengah snapshot.** Status penanda dan progres WAL harus ikut di-checkpoint.
-    - **Batas memori.** Buffer per subject pada tabel besar perlu batas, beserta perilakunya saat batas tercapai.
+    - ~~**Batas memori.**~~ Diputuskan (§5.4): batas per subject. Saat penuh, record tertua dilepas dengan `history = partial`, dan job tidak gagal.
     - **Asumsi urutan.** Progres WAL mengandaikan urutan commit mengikuti event time. Bila tidak, perlu *allowed lateness*.
-    - **Konfigurasi.** Kolom event time wajib dideklarasikan di source. Mode ini sebaiknya dipilih per node `onnx_infer` (mis. `snapshot: score | eventtime`), bukan per source.
+    - ~~**Konfigurasi.**~~ Diputuskan (§5.4): `snapshot.mode: score | eventtime` per node `onnx_infer`, wajib eksplisit untuk node dengan fitur riwayat. Kolom event time wajib dideklarasikan di source.
 11. **Plugin connector (§5.7):**
     - Perlukah connector Flink SQL yang sudah ada (via Table API) bisa dibungkus tanpa menulis kode, cukup descriptor + JAR aslinya? Bentrok dependensi membuat ini berisiko.
     - ~~Classloader terpisah per plugin, atau cukup *shading*?~~ Diputuskan: *shading* wajib, satu classloader per job (§5.7). Classloader per plugin baru dipertimbangkan bila connector penting terbukti tidak bisa di-shade.
@@ -995,5 +1026,5 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - Label untuk menilai dan melatih ulang model pemilih context ("context mana yang benar"): dari mana dikumpulkan?
 15. **Perlindungan field (§5.10):**
     - Teks bebas (deskripsi, keluhan) bisa memuat NIK atau nomor kartu di dalam kalimat. Mengenkripsi seluruh field membuat model teks (mis. Laya) tidak bisa membacanya. Perlukah redaksi pola atau detektor PII di source, dan bagaimana menangani redaksi yang terlewat?
-    - Siapa yang menandai field sensitif: pemakai per pipeline, atau katalog schema per sumber agar tidak terlupa di pipeline baru?
-16. **Error runtime di ekspresi (§5.2):** pembagian dengan nol, cast string yang tidak valid, overflow di luar DECIMAL. Pilihannya: record diteruskan dengan signal `INVALID` dan hasil NULL, dikirim ke side output, atau job gagal seperti Flink SQL. Bila berbeda dari Flink SQL, janji kesetaraan dengan node `sql` perlu pengecualian yang tertulis.
+    - ~~Siapa yang menandai field sensitif?~~ Diputuskan (§5.10): katalog schema per sumber. Pipeline hanya boleh menambah atau memperketat.
+16. ~~**Error runtime di ekspresi (§5.2):**~~ Diputuskan: hasil NULL dan signal `INVALID`, job tidak gagal. Ini pengecualian resmi dari kesetaraan dengan node `sql`. Pertanyaan awalnya: pembagian dengan nol, cast string yang tidak valid, overflow di luar DECIMAL. Pilihannya: record diteruskan dengan signal `INVALID` dan hasil NULL, dikirim ke side output, atau job gagal seperti Flink SQL. Bila berbeda dari Flink SQL, janji kesetaraan dengan node `sql` perlu pengecualian yang tertulis.
