@@ -169,7 +169,9 @@ Signal ber-`value_kind: category` menyatakan **kelas** record, mis. kategori mer
 
 **Ekspresi.** Semua ekspresi di pipeline (`map`, `filter`, `validate`, `derive` di §5.10) memakai **subset ekspresi SQL**, sintaks yang sama dengan node `sql`, sehingga pemakai cukup belajar satu bahasa. Ekspresi dievaluasi di dalam operator Arus, bukan oleh planner Flink, sehingga bisa dipakai juga di operator source dan sink. Subsetnya:
 - hanya fungsi deterministik; tidak boleh ada waktu sistem (`CURRENT_TIMESTAMP`, `NOW()`), angka acak, subquery, atau akses ke luar record;
-- tipe diperiksa terhadap schema port saat validasi, dan field yang dibaca dilacak, supaya aturan field terlindungi (§5.10) bisa ditegakkan;
+- tipe diperiksa ketat terhadap schema port saat validasi, **tanpa cast implisit** (`amount + status` adalah error, bukan cast diam-diam);
+- field yang dibaca dilacak, dan aturan field terlindungi (§5.10) dicek pada ekspresi **seperti ditulis**, sebelum penyederhanaan apa pun, supaya pelanggaran dan jejak baca tidak hilang;
+- **semantiknya dipatok ke Flink SQL**: ekspresi yang sama di `map`/`filter` dan di node `sql` WAJIB memberi hasil yang sama, termasuk pembulatan, overflow, dan NULL. Fungsi yang diizinkan berupa daftar eksplisit, dan setiap fungsi baru masuk hanya bila lolos uji kesetaraan terhadap Flink SQL. Contohnya `CAST(.. AS DECIMAL(p, s))`, yang membulatkan HALF_UP dan menghasilkan NULL bila melebihi `p` digit, sehingga tipe hasilnya nullable;
 - aturan Route (§7.4) tetap memakai operator sederhananya sendiri (`eq`, `in`, `prefix`, `range`).
 
 Source dan sink adalah plugin connector (§5.7), termasuk yang bawaan. Node jenis lain ditambahkan sebagai plugin dengan pola yang sama: descriptor (config schema, port, schema I/O), implementasi operator Flink, dan validator konfigurasi (Lampiran D.11).
@@ -940,7 +942,12 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 ## Lampiran D: Pertanyaan terbuka
 1. Perlukah jalur inference sinkron (HTTP) di luar stream, mis. untuk validasi saat check-in, atau cukup stream?
 2. ~~DataStream API atau Flink SQL?~~ Diputuskan: keduanya, per node. Node bawaan di DataStream; pemakai boleh menambah node `sql` (§5.2).
-3. ~~Bahasa ekspresi?~~ Diputuskan: subset ekspresi SQL (§5.2). Evaluator yang bisa disematkan di operator DataStream perlu diuji lewat spike.
+3. ~~Bahasa ekspresi?~~ Diputuskan: subset ekspresi SQL (§5.2). **Terbukti di spike** `spike/sql-expr`, memakai Calcite `calcite-core` tanpa planner Flink:
+    - Ekspresi dikompilasi sekali ke bytecode (6–20 ms) dan dievaluasi 25–120 ns per record di dalam operator DataStream.
+    - 18 ekspresi terlarang ditolak saat kompilasi, termasuk 9 penyalahgunaan field terlindungi.
+    - 13 ekspresi yang diterima memberi 0 selisih terhadap baseline Java dan terhadap Flink SQL.
+    - Runtime Calcite **tidak** otomatis sama dengan Flink SQL. `CAST(DOUBLE AS DECIMAL)` memotong di Calcite tetapi membulatkan di Flink (9.941/20.000 nilai berbeda), sehingga evaluator menulis ulang fungsi yang berbeda ke semantik Flink. Uji kesetaraan menjadi gerbang wajib *allow-list* fungsi (§5.2).
+    - Sisa pekerjaan: allow-list lengkap, zona waktu (`TIMESTAMP_LTZ`), tipe bersarang, dan perilaku error runtime (signal `INVALID` atau job gagal; lihat D.16).
 4. Teknologi control plane & UI.
 5. Apakah `signal_merge` otomatis ditambahkan compiler bila ada >1 node penghasil signal, atau eksplisit di DAG?
 6. Evidence ONNX: cukup deviasi dari baseline, atau perlu atribusi model (mis. SHAP dihitung saat training untuk model pohon)?
@@ -989,3 +996,4 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 15. **Perlindungan field (§5.10):**
     - Teks bebas (deskripsi, keluhan) bisa memuat NIK atau nomor kartu di dalam kalimat. Mengenkripsi seluruh field membuat model teks (mis. Laya) tidak bisa membacanya. Perlukah redaksi pola atau detektor PII di source, dan bagaimana menangani redaksi yang terlewat?
     - Siapa yang menandai field sensitif: pemakai per pipeline, atau katalog schema per sumber agar tidak terlupa di pipeline baru?
+16. **Error runtime di ekspresi (§5.2):** pembagian dengan nol, cast string yang tidak valid, overflow di luar DECIMAL. Pilihannya: record diteruskan dengan signal `INVALID` dan hasil NULL, dikirim ke side output, atau job gagal seperti Flink SQL. Bila berbeda dari Flink SQL, janji kesetaraan dengan node `sql` perlu pengecualian yang tertulis.
