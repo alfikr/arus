@@ -5,7 +5,7 @@
 |---|---|
 | Status | **DRAFT v0.1**: konsep dirumuskan ulang dari GDE v1 ([archive/gde-spec-v1.md](archive/gde-spec-v1.md)) |
 | Tanggal | 2026-12-05 |
-| Teknologi dikunci | Flink (data plane), ONNX Runtime (inference), sklearn (training) |
+| Teknologi dikunci | Flink (data plane), ONNX Runtime (inference), sklearn (training bawaan; release eksternal lewat §6.4) |
 | Pemakai pertama | Platform presensi (attendance); dirancang untuk banyak proyek |
 | Normatif | §1–§13. Lampiran bersifat non-normatif kecuali disebut lain. |
 
@@ -109,7 +109,8 @@ Arus adalah **engine stream ETL berbasis Flink** (sekelas NiFi / Debezium) denga
 |---|---|
 | `code` | Kode stabil huruf besar. Core: tanpa namespace. Ekstensi: `<namespace>.<NAME>`. |
 | `description` | Arti universal. |
-| `value_kind` | `probability` (0–1 terkalibrasi), `score` (0–1 tidak terkalibrasi), `boolean`. |
+| `value_kind` | `probability` (0–1 terkalibrasi), `score` (0–1 tidak terkalibrasi), `boolean`, `category` (satu atau beberapa kelas dari daftar tetap, §4.4). |
+| `classes` | Hanya untuk `category`: daftar kelas yang sah, dengan arti tiap kelas. |
 | `status` | `active`, `deprecated`, `retired`. Kode tidak pernah dipakai ulang. |
 
 ### 4.2 Core signal set
@@ -125,6 +126,19 @@ Arus adalah **engine stream ETL berbasis Flink** (sekelas NiFi / Debezium) denga
 ### 4.3 Signal state & summary
 - State: `ACTIVE | UNCERTAIN | INACTIVE | NOT_EVALUATED`.
 - Summary per evaluasi gabungan (§5.4): `CLEAR` (semua INACTIVE), `SIGNALED` (≥1 ACTIVE), `UNCERTAIN` (tak ada ACTIVE, ≥1 UNCERTAIN), `UNSCORED` (gagal / tidak ada yang bisa dinilai).
+- Signal `category` tidak ikut menentukan summary. Kelas yang terpilih adalah keterangan tentang record, bukan tanda bahaya, sehingga `SIGNALED` tetap berarti ada signal penilaian yang `ACTIVE`.
+
+### 4.4 Signal kategori
+Signal ber-`value_kind: category` menyatakan **kelas** record, mis. kategori merchant, atau context mana yang menilai record (§5.9).
+- Core signal set tidak memuat type kategori, karena arti kelasnya selalu milik pemakai. Type kategori selalu ekstensi (`<namespace>.<NAME>`) dengan `classes` yang terdaftar.
+- `cardinality`: `single` (tepat satu kelas) atau `multi` (nol atau lebih kelas, masing-masing dengan peluang ya/tidak sendiri).
+- State:
+  - `ACTIVE`: model memilih dengan yakin. Untuk `single`, prediction set berisi tepat satu kelas.
+  - `UNCERTAIN`: model abstain, atau prediction set berisi lebih dari satu kelas pada `single`.
+  - `NOT_EVALUATED`: gagal atau timeout.
+
+  `INACTIVE` tidak dipakai untuk `category`.
+- Keyakinan WAJIB terkalibrasi dan diukur di assessment: kalibrasi (ECE), cakupan prediction set pada `alpha`, serta laju abstain dan presisi di antara jawaban yang tidak abstain. Gerbang keputusan memakai state, bukan angka peluang mentah.
 
 ---
 
@@ -143,7 +157,7 @@ Arus adalah **engine stream ETL berbasis Flink** (sekelas NiFi / Debezium) denga
 | **Signal bawaan** | `validate`, `dedup`, `late_data` (§5.3) |
 | **Inference** | `onnx_infer` (§5.4) |
 | **Combine** | `signal_merge` (§5.4) |
-| **Router** | `route_by` (kondisi atas field/signal → port output berbeda), `context_dispatch` (aturan → ML context yang menilai record, §5.9) |
+| **Router** | `route_by` (kondisi atas field/signal → port output berbeda), `context_dispatch` (key record, atau model bila tanpa key → ML context yang menilai record, §5.9) |
 | **Sink** | `kafka`, `jdbc` (upsert), `file`/`iceberg`, `signal_store`, `dataset` (menulis ke Dataset sebagai kandidat version) |
 
 Source dan sink adalah plugin connector (§5.7), termasuk yang bawaan. Node jenis lain ditambahkan sebagai plugin dengan pola yang sama: descriptor (config schema, port, schema I/O), implementasi operator Flink, dan validator konfigurasi (Lampiran D.11).
@@ -167,7 +181,7 @@ Node signal bawaan BOLEH dikonfigurasi untuk meneruskan record (dengan signal te
 - Fitur stateful (mis. selisih dengan transaksi sebelumnya per subject) mengandaikan urutan event per subject. Source WAJIB dipartisi per `subject_key` (mis. key topik Kafka), atau node WAJIB menangani record yang datang tidak berurutan: event time state tidak boleh mundur, dan record itu ditandai di provenance. Spike fraud-onnx: source yang dibaca paralel tanpa partisi per akun membuat separuh record punya jeda waktu negatif atau berjam-jam.
 - Output record = record asli + lampiran `arus.evaluation` (kontrak §8), atau hanya signal ke port terpisah (konfigurasi).
 
-`signal_merge`: menggabungkan signal dari beberapa node atas `record_id` yang sama menjadi satu Evaluation Result dengan summary. Strategi per signal type: `max` (bawaan), `weighted_mean`, `priority`, `any_active`/`all_active` (boolean). Registry WAJIB menolak penggabungan `probability` dengan `score` tanpa kalibrasi. Di belakang `context_dispatch`, daftar signal yang diharapkan mengikuti context yang terpilih (§5.9).
+`signal_merge`: menggabungkan signal dari beberapa node atas `record_id` yang sama menjadi satu Evaluation Result dengan summary. Strategi per signal type: `max` (bawaan), `weighted_mean`, `priority`, `any_active`/`all_active` (boolean). Registry WAJIB menolak penggabungan `probability` dengan `score` tanpa kalibrasi. Di belakang `context_dispatch`, daftar signal yang diharapkan mengikuti context yang terpilih (§5.9). Strategi penggabungan tidak berlaku untuk signal `category`: signal itu diteruskan apa adanya, dan dua node yang menerbitkan type kategori yang sama atas satu record ditolak compiler.
 
 ### 5.5 Identitas & semantik pengiriman
 - `record_id`: diambil dari field yang dikonfigurasi di source, atau dibangkitkan deterministik dari (source, partisi, offset).
@@ -349,10 +363,10 @@ Monitor connector (slot, §5.6) tetap berlaku.
 
 
 ### 5.9 Pemilihan context (`context_dispatch`)
-Satu jenis event bisa perlu dinilai oleh beberapa ML context, dan event jenis lain oleh context yang berbeda. Node `context_dispatch` memilih **context mana** yang menilai setiap record. Pemilihan **model** di dalam satu context tetap urusan Route (§7). Contoh pemakaiannya: JEV memilih antara FRAUD, CREDIT_RISK, dan CLASSIFICATION.
+Satu jenis event bisa perlu dinilai oleh beberapa ML context, dan event jenis lain oleh context yang berbeda. Node `context_dispatch` memilih **context mana** yang menilai setiap record. Pemilihan **model** di dalam satu context tetap urusan Route (§7).
 
 ```
-source → ekstraksi fitur → context_dispatch (JEV)
+source → ekstraksi fitur → context_dispatch
                               ├─ FRAUD          → onnx_infer[fraud-route]
                               ├─ CREDIT_RISK    → onnx_infer[credit-risk-route]
                               ├─ CLASSIFICATION → onnx_infer[classification-route]
@@ -361,49 +375,49 @@ source → ekstraksi fitur → context_dispatch (JEV)
 ```
 
 ```yaml
-node: jev
+node: pick-context
 type: context_dispatch
-mode: all_matches                  # all_matches (bawaan) | first_match
-rules:
-  - id: payment
-    when: "event_type == 'PAYMENT'"
-    contexts: [FRAUD, CREDIT_RISK]
-  - id: merchant-signup
-    when: "event_type == 'MERCHANT_SIGNUP'"
-    contexts: [CLASSIFICATION]
-on_no_match: unmatched_port        # unmatched_port | default | drop
-default_contexts: []               # dipakai bila on_no_match = default
+key: event_type                    # field record yang menyatakan context
+map:
+  PAYMENT: [FRAUD, CREDIT_RISK]
+  MERCHANT_SIGNUP: [CLASSIFICATION]
+when_no_key:                       # key kosong atau nilainya tidak ada di map
+  model:
+    route: context-route           # model pemilih context, mis. Laya (Lampiran A)
+    input: description             # field teks yang dibaca model
+  on_uncertain: unmatched_port     # unmatched_port | default
+default_contexts: []               # dipakai bila on_uncertain = default
 ```
 
-**Aturan.** `context_dispatch` hanya berbasis aturan deklaratif, bukan model.
-- `when` memakai bahasa ekspresi yang sama dengan `map`/`filter` (Lampiran D.3), dan hanya boleh membaca field record serta output node sebelumnya. Lookup eksternal dan waktu sistem tidak boleh dipakai, sehingga record yang sama selalu mendapat context yang sama, termasuk saat replay (§10.1).
-- `all_matches` menjalankan gabungan context dari semua aturan yang cocok. `first_match` berhenti di aturan pertama yang cocok.
-- Setiap aturan WAJIB punya `id` stabil. Id itu masuk provenance.
+**Jalur key (utama).** Bila record membawa key yang ada di `map`, context diambil dari tabel itu.
+- Jalur ini tanpa model dan tanpa latensi tambahan, dan record yang sama selalu mendapat context yang sama, termasuk saat replay (§10.1).
+- Satu nilai key boleh memetakan ke beberapa context. Record lalu disalin ke semua port context itu.
+
+**Jalur tanpa key.** Untuk record yang tidak membawa key, mis. teks bebas tanpa jenis event, `when_no_key` menentukan perilakunya:
+- `model`: model pemilih context membaca field `input` dan memilih satu atau beberapa context.
+  - Model ini adalah ML context tersendiri. Pilihan jawabannya adalah daftar context di `map`, outputnya `value_kind: category` (§4.1), dan ia dipanggil lewat Route seperti model lain, sehingga bisa diganti tanpa redeploy dan di-pin saat replay.
+  - Jawaban yang tidak yakin (`UNCERTAIN`: model abstain, atau prediction set berisi lebih dari satu context saat hanya satu yang boleh dipilih) mengikuti `on_uncertain`.
+  - Gagal atau timeout diperlakukan sama dengan tidak yakin.
+- `unmatched_port`: tanpa model. Record langsung keluar lewat port `unmatched`. Pipeline yang semua record-nya punya key memakai ini.
 
 **Port dan pemeriksaan compiler.**
-- Node punya satu port output per context yang disebut di aturan, ditambah port `unmatched`. Record disalin ke setiap port yang terpilih.
-- Node `onnx_infer` di belakang port sebuah context WAJIB memakai Route yang melayani context itu (§6.5). Bila tidak, compiler menolak pipeline.
-- Ekspresi `when` diperiksa terhadap schema port input saat validasi.
-- Editor menyediakan uji kering atas sampel data: sebaran record per context, jumlah yang `unmatched`, dan aturan yang tidak pernah cocok.
-
-**Record tanpa context.** Record tidak boleh hilang diam-diam.
-- `unmatched_port` (bawaan): record keluar lewat port `unmatched`. Compiler WAJIB menolak pipeline bila port itu tidak tersambung.
-- `default`: record dikirim ke `default_contexts`.
-- `drop`: record dibuang. Pilihan ini harus ditulis eksplisit, editor memperingatkannya, dan record yang dibuang dihitung di `dispatch_unmatched_total`.
+- Node punya satu port output per context yang disebut di `map`, ditambah port `unmatched`.
+- Node `onnx_infer` di belakang port sebuah context WAJIB memakai Route yang melayani context itu (§6.5).
+- Pilihan jawaban model pemilih context WAJIB sama dengan daftar context di `map`. Gerbang kompatibilitas Route (§7.3) menolak release dengan pilihan jawaban yang berbeda.
+- Compiler WAJIB menolak pipeline bila port `unmatched` tidak tersambung.
+- Editor menyediakan uji kering atas sampel data: sebaran per context, porsi record lewat jalur key vs model, dan jumlah `unmatched`.
 
 **Penggabungan.** `signal_merge` di belakang dispatch WAJIB memakai hasil dispatch sebagai daftar context yang diharapkan untuk record itu:
 - context yang terpilih tetapi tidak menghasilkan signal tampil sebagai `NOT_EVALUATED`;
 - context yang memang tidak terpilih tidak tampil sama sekali.
 
-Tanpa aturan ini, "tidak dinilai karena gagal" tidak bisa dibedakan dari "tidak dinilai karena tidak dipilih".
-
 **Fitur stateful dan data latih.** Dispatch mengubah apa yang dilihat state sebuah context.
-- Fitur stateful yang dihitung **setelah** dispatch hanya melihat event yang dipilih untuk context itu. Contoh: "jeda sejak transaksi sebelumnya" di cabang FRAUD tidak menghitung event yang tidak dikirim ke FRAUD.
-- Fitur yang dihitung **sebelum** dispatch melihat semua event.
-- Dataset version untuk sebuah context WAJIB dibentuk dengan aturan dispatch dan letak perhitungan fitur yang sama dengan pipeline yang memakainya, dan mencatat versi pipeline sumbernya (§6.2). Bila tidak, model dilatih atas data yang berbeda dari yang dinilainya di produksi.
-- Subject key boleh berbeda per cabang (mis. FRAUD per akun, CREDIT_RISK per nasabah). Fitur stateful bersama sebelum dispatch hanya mungkin untuk subject key yang sama.
+- Fitur stateful yang dihitung **setelah** dispatch hanya melihat event yang dikirim ke context itu. Fitur yang dihitung **sebelum** dispatch melihat semua event.
+- Dataset version untuk sebuah context WAJIB dibentuk dengan dispatch yang sama dengan pipeline yang memakainya: versi pipeline (pemetaan key) dan, bila jalur model dipakai, release model pemilih context. Keduanya tercatat di lineage dataset (§6.2).
+- Mengganti release model pemilih context mengubah data yang masuk ke context di belakangnya. Route Registry WAJIB memperingatkan bahwa assessment context-context itu dibuat atas dispatch yang berbeda.
+- Subject key boleh berbeda per cabang. Fitur stateful bersama sebelum dispatch hanya mungkin untuk subject key yang sama.
 
-**Perubahan aturan.** Aturan dispatch adalah bagian definisi pipeline. Mengubahnya = versi pipeline baru, di-deploy lewat savepoint (§13). Node inference di tiap cabang mempertahankan `node_id`, sehingga state-nya tidak hilang. Pindah model di sebuah context tetap hot lewat Route.
+**Perubahan.** `map` adalah bagian definisi pipeline: mengubahnya = versi pipeline baru, di-deploy lewat savepoint (§13), dan state tiap cabang tetap karena `node_id` tidak berubah. Model pemilih context berganti hot lewat Route-nya.
 
 ---
 
@@ -420,12 +434,12 @@ ML context version menetapkan pertanyaannya (§6.5); semua langkah sesudahnya di
 - Sumber: unggahan file, sink `dataset` dari pipeline, atau snapshot tabel.
 - Dataset version immutable: schema, jumlah baris, hash isi, statistik ringkas, lineage (pipeline/sink/rentang waktu).
 - Label: kolom label opsional; bisa ditambahkan dengan join ke data `feedback` saat membentuk version.
-- Dataset version yang dibentuk dari pipeline dengan `context_dispatch` mencatat versi pipeline itu, karena aturan dispatch menentukan event mana yang masuk ke context (§5.9).
+- Dataset version yang dibentuk dari pipeline dengan `context_dispatch` mencatat versi pipeline itu dan, bila jalur model dipakai, release model pemilih context, karena keduanya menentukan event mana yang masuk ke context (§5.9).
 - Disimpan sebagai Parquet/Iceberg di object storage.
 
 ### 6.3 Preparation, training, assessment
 - **Preparation** berversi: validasi, feature mapping, preprocessing (scaler, encoder, imputasi), split (acak/berbasis waktu/berbasis grup subject). Preprocessing WAJIB dapat diekspor ke ONNX bersama model (sklearn `Pipeline`).
-- **Training Run**: satu/lebih kandidat algoritma + hyperparameter (grid/acak). Per signal type: unsupervised (`ANOMALY`: IsolationForest, LOF, …) atau supervised (`SUSPECT`: classifier). Output dikalibrasi (`CalibratedClassifierCV` atau setara) agar `value_kind = probability` bila memungkinkan.
+- **Training Run**: satu/lebih kandidat algoritma + hyperparameter (grid/acak). Per signal type: unsupervised (`ANOMALY`: IsolationForest, LOF, …) atau supervised (`SUSPECT`: classifier; type kategori: classifier multi-kelas). Output dikalibrasi (`CalibratedClassifierCV` atau setara) agar `value_kind = probability` bila memungkinkan.
 - **Assessment**: metrik pada split uji per signal type (AUC, precision/recall pada threshold, Brier/kalibrasi; untuk unsupervised: laju flag pada data acuan, stabilitas); perbandingan dengan release yang sedang dirujuk route; **rekomendasi threshold** (`uncertain`, `active`).
 - Bila release memakai fitur stateful, metrik assessment WAJIB juga dilaporkan **per state subject** (`cold` = belum punya riwayat, `warm`). Di data latih, record cold hanya sebagian kecil, sehingga rata-rata keseluruhan bisa menutupinya. Di awal stream atau setelah state hilang, hampir semua record cold. Spike fraud-onnx: FPR keseluruhan 0,5%, tetapi FPR record cold 45%.
 - Training & assessment berjalan di arus-trainer; tidak di Flink.
@@ -455,6 +469,14 @@ CANDIDATE ─▶ VALIDATED ─▶ RELEASED ─▶ DEPRECATED ─▶ RETIRED
 | RELEASED → DEPRECATED | Tidak lagi target utama route mana pun; masih boleh dipakai replay/rollback. |
 | DEPRECATED → RETIRED | Tidak dirujuk route mana pun; artefak disimpan sesuai retensi audit. |
 
+
+**Release eksternal.** Release BOLEH dibuat di luar arus-trainer, mis. classifier teks dari Laya untuk pemilih context (§5.9), dengan syarat yang sama dengan release bawaan:
+- artefaknya ONNX (P7). Model yang hanya berjalan di PyTorch atau framework lain TIDAK BOLEH dimuat di data plane;
+- manifest lengkap sesuai tabel di atas, dengan context version-nya;
+- uji kesetaraan output framework asal vs ONNX pada sampel acuan;
+- assessment dijalankan Arus atas dataset version milik context itu, bukan hanya angka dari pembuatnya.
+
+Release eksternal masuk sebagai `CANDIDATE` dan menjalani lifecycle yang sama.
 
 ### 6.5 ML context dan feature set
 **ML context** adalah pertanyaan yang dijawab model: hal apa yang dinilai, dengan masukan apa, dan keluarannya berarti apa. Context dimiliki satu domain dan berversi (`customer-risk@2`). Makna domain ada di isi context buatan pemakai, bukan di engine (P1).
@@ -570,6 +592,25 @@ Perubahan yang tidak kompatibel = context version baru (`customer-risk@3`) → r
 ```
 Signal yang dijanjikan kontrak tetapi tidak dapat dinilai WAJIB muncul dengan `NOT_EVALUATED`.
 
+Signal kategori (§4.4) memakai field `class`/`classes` dan `probabilities` sebagai pengganti `value` dan `thresholds`:
+```json
+{
+  "type": "shop.MERCHANT_CATEGORY",
+  "state": "UNCERTAIN",
+  "value_kind": "category",
+  "cardinality": "single",
+  "class": "electronics",
+  "probabilities": { "electronics": 0.48, "telco": 0.41, "other": 0.11 },
+  "prediction_set": ["electronics", "telco"],
+  "alpha": 0.1,
+  "abstain": false,
+  "source": { "node": "merchant-classify", "release": "merchant-cls-v3", "role": "active" }
+}
+```
+- `prediction_set` adalah semua kelas yang masih mungkin pada tingkat `alpha`.
+- `abstain` berarti model menolak memutuskan.
+- Untuk `cardinality: multi`, `class` diganti `classes` (kelas yang terpilih).
+
 ### 8.3 Evidence
 ```json
 { "id": "e1", "kind": "feature", "name": "distance_km", "value": 12.4,
@@ -593,7 +634,7 @@ Signal yang dijanjikan kontrak tetapi tidak dapat dinilai WAJIB muncul dengan `N
   "features": { "distance_km": 12.4, "hour_of_day": 7 },
   "missing_features": [],
   "subject_state": { "history": "cold", "imputed": ["secs_since_prev"] },
-  "dispatch": { "node": "jev", "rules": ["payment"], "contexts": ["FRAUD", "CREDIT_RISK"] },
+  "dispatch": { "node": "pick-context", "method": "key", "key": "PAYMENT", "contexts": ["FRAUD", "CREDIT_RISK"] },
   "shadow": [ { "release": "risk-model-v9", "value": { "ANOMALY": 0.64 } } ],
   "timings_ms": { "infer": 3, "total": 5 }
 }
@@ -601,7 +642,7 @@ Signal yang dijanjikan kontrak tetapi tidak dapat dinilai WAJIB muncul dengan `N
 - `features` = nilai fitur yang **benar-benar** masuk ke model (termasuk hasil `window_aggregate`). Ini WAJIB disimpan (minimal di signal store) agar evaluasi dapat direproduksi walau state jendela waktu sudah berubah.
 - `subject_state` mencatat apakah fitur stateful berasal dari riwayat atau dari aturan cold-start release, sehingga signal pada subject baru bisa dibedakan saat review.
 - Hasil shadow tidak tampil di `signals`.
-- `dispatch` hanya ada bila record melewati `context_dispatch`: aturan yang cocok dan context yang terpilih (§5.9).
+- `dispatch` hanya ada bila record melewati `context_dispatch` (§5.9). `method: key` mencatat nilai key. `method: model` mencatat route revision dan release model pemilih context beserta signal kategorinya (`probabilities`, `prediction_set`, `abstain`), sehingga bisa dilacak kenapa sebuah record tidak dinilai oleh context tertentu.
 
 ### 8.6 Versi kontrak
 Aditif → minor. Ubah makna/hapus field → major; dua major didukung paralel selama transisi. Konsumen WAJIB mengabaikan field tak dikenal.
@@ -796,6 +837,7 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 | Data plane | Apache Flink (DataStream + Table API) | dikunci |
 | CDC | Flink CDC connectors | kandidat |
 | Inference | ONNX Runtime (Java API di operator Flink) | dikunci |
+| Model pemilih context (record tanpa key, §5.9) | [Laya](https://github.com/NandhaKishorM/laya), encoder klasik yang diekspor ke ONNX. Engine vega (pembaca LLM) tidak dipakai di data plane selama hanya berjalan di PyTorch (P7). | kandidat, perlu spike |
 | Training | sklearn + `skl2onnx`, worker Python | dikunci |
 | Registry | PostgreSQL | kandidat |
 | Object storage | S3-compatible (MinIO) | kandidat |
@@ -865,6 +907,7 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - Bolehkah feature set dan ML context juga `shared`, atau hanya model?
     - Bolehkah pipeline di domain B memakai route milik domain A, atau route selalu satu domain dengan pipeline-nya?
     - Pindah domain (mis. reorganisasi tim): didukung, atau buat ulang?
-14. **Context dispatch dan output kategori (§5.9):**
-    - Context seperti CLASSIFICATION mengeluarkan kelas, bukan penilaian ya/tidak. Perlu `value_kind: category` (kelas + sebaran peluang) di §4/§8, atau satu signal biner per kelas?
-    - Perlukah aturan dispatch bisa diubah tanpa redeploy (seperti Route), atau cukup lewat versi pipeline?
+14. **Context dispatch (§5.9):**
+    - ~~Output kategori dan perubahan dispatch tanpa redeploy.~~ Diputuskan: `value_kind: category` (§4.4); pemetaan key ikut versi pipeline, model pemilih context berganti hot lewat Route.
+    - Laya sebagai model pemilih context: ekspor encoder ke ONNX, kesetaraan output dengan PyTorch, dan latensi per record di CPU lewat ONNX Runtime Java belum diuji.
+    - Label untuk menilai dan melatih ulang model pemilih context ("context mana yang benar"): dari mana dikumpulkan?
