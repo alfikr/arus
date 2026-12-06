@@ -154,12 +154,23 @@ Signal ber-`value_kind: category` menyatakan **kelas** record, mis. kategori mer
 | Kategori | Node v0.1 |
 |---|---|
 | **Source** | `kafka`, `cdc` (Flink CDC: PostgreSQL, MySQL, …), `file` (S3/MinIO, lokal; CSV/JSON/Parquet), `http_ingest`, `feedback` |
-| **Transform** | `map` (ekspresi/proyeksi), `filter`, `flatten`, `join` (stream–stream berjendela, stream–tabel/lookup), `enrich` (lookup ke DB/cache), `window_aggregate` (tumbling/sliding/session, per subject key), `schema_cast`, `union`, `split` |
+| **Transform** | `map` (ekspresi/proyeksi), `filter`, `flatten`, `join` (stream–stream berjendela, stream–tabel/lookup), `enrich` (lookup ke DB/cache), `window_aggregate` (tumbling/sliding/session, per subject key), `schema_cast`, `union`, `split`, `sql` (Flink SQL buatan pemakai, lihat di bawah) |
 | **Signal bawaan** | `validate`, `dedup`, `late_data` (§5.3) |
 | **Inference** | `onnx_infer` (§5.4) |
 | **Combine** | `signal_merge` (§5.4) |
 | **Router** | `route_by` (kondisi atas field/signal → port output berbeda), `context_dispatch` (key record, atau model bila tanpa key → ML context yang menilai record, §5.9) |
 | **Sink** | `kafka`, `jdbc` (upsert), `file`/`iceberg`, `signal_store`, `dataset` (menulis ke Dataset sebagai kandidat version) |
+
+**Kompilasi.** Compiler menghasilkan job DataStream. Setiap node bawaan menjadi operator dengan UID dari `node_id`, sehingga state-nya bertahan saat upgrade lewat savepoint (§13). Node `sql` disambungkan ke job lewat Table API. Untuk node `sql` berlaku:
+- isinya satu query Flink SQL atas port input-nya; schema output diturunkan dari query dan diperiksa seperti port lain;
+- node `sql` tanpa state (filter, proyeksi) tidak punya batasan tambahan;
+- node `sql` dengan state (join, agregasi, `OVER`) memakai UID yang dibuat planner Flink, bukan dari `node_id`. Mengubah query-nya bisa membuat state node itu hilang saat restore. *Compiled plan* di-pin per versi pipeline, dan editor WAJIB memperingatkan saat query node stateful berubah;
+- field terlindungi (§5.10) masuk sebagai ciphertext bertipe `BYTES`, dan compiler menolak query yang memakainya selain diteruskan (dan cek kesamaan untuk mode `deterministic`).
+
+**Ekspresi.** Semua ekspresi di pipeline (`map`, `filter`, `validate`, `derive` di §5.10) memakai **subset ekspresi SQL**, sintaks yang sama dengan node `sql`, sehingga pemakai cukup belajar satu bahasa. Ekspresi dievaluasi di dalam operator Arus, bukan oleh planner Flink, sehingga bisa dipakai juga di operator source dan sink. Subsetnya:
+- hanya fungsi deterministik; tidak boleh ada waktu sistem (`CURRENT_TIMESTAMP`, `NOW()`), angka acak, subquery, atau akses ke luar record;
+- tipe diperiksa terhadap schema port saat validasi, dan field yang dibaca dilacak, supaya aturan field terlindungi (§5.10) bisa ditegakkan;
+- aturan Route (§7.4) tetap memakai operator sederhananya sendiri (`eq`, `in`, `prefix`, `range`).
 
 Source dan sink adalah plugin connector (§5.7), termasuk yang bawaan. Node jenis lain ditambahkan sebagai plugin dengan pola yang sama: descriptor (config schema, port, schema I/O), implementasi operator Flink, dan validator konfigurasi (Lampiran D.11).
 
@@ -186,9 +197,10 @@ Node signal bawaan BOLEH dikonfigurasi untuk meneruskan record (dengan signal te
 
 ### 5.5 Identitas & semantik pengiriman
 - `record_id`: diambil dari field yang dikonfigurasi di source, atau dibangkitkan deterministik dari (source, partisi, offset).
-- `evaluation_id` = hash deterministik (`pipeline@version`, `node_id`, `record_id`, `release_id`) → replay/retry tidak menggandakan evaluasi.
+- `evaluation_id` = hash deterministik (`pipeline@version`, `node_id`, `record_id`, posisi sumber, `release_id`, `route.revision`) → retry dengan masukan yang sama tidak menggandakan evaluasi. Posisi sumber membedakan insert dari update record yang sama (§5.6). Revisi route membedakan hasil dengan ambang berbeda.
+- **Hasil terkini** sebuah record pada sebuah node diidentifikasi oleh (`pipeline@version`, `node_id`, `record_id`). Signal store menyimpan semua evaluasi per `evaluation_id` sebagai riwayat, dan menandai yang terakhir sebagai hasil terkini.
 - Exactly-once end-to-end SEBAIKNYA dipakai (checkpoint Flink + sink transaksional/idempoten). Sink yang tidak mendukung WAJIB idempoten atas `evaluation_id`/`record_id`.
-- Setelah restore, record sejak checkpoint terakhir diproses ulang, dan route yang terbit saat job mati bisa sudah berlaku. Akibatnya, hasil ulang bisa berbeda state (mis. ambang baru) walau `evaluation_id` sama. Sink at-least-once WAJIB *upsert* per `evaluation_id` (tulisan terakhir menang), bukan append. (Spike: 94 record diproses ulang, skor identik, 2 berbeda state karena rev 5.)
+- Setelah restore, record sejak checkpoint terakhir diproses ulang, dan route yang terbit saat job mati bisa sudah berlaku. Bila revisinya sama, hasil ulang punya `evaluation_id` yang sama dan sink at-least-once WAJIB *upsert* per `evaluation_id`. Bila revisinya berbeda (mis. ambang baru), hasil ulang punya `evaluation_id` baru. Kedua evaluasi tersimpan, dan sink WAJIB menjadikan yang terakhir sebagai hasil terkini per (`pipeline@version`, `node_id`, `record_id`), bukan append tanpa urutan. (Spike: 94 record diproses ulang, skor identik, 2 berbeda state karena rev 5; dengan aturan ini keduanya punya id berbeda dan hasil rev 5 menjadi hasil terkini.)
 
 ### 5.6 Source `cdc`
 Mengikuti model Debezium: operasi yang didengar dipilih di konfigurasi source.
@@ -204,7 +216,7 @@ source:
 ```
 - Operasi yang tidak didengar dibuang di source dan dihitung di metrik (`cdc_skipped_total{op}`), tidak diam-diam hilang.
 - Setiap record membawa metadata `arus.cdc`: `op` (`r|c|u|d`), posisi sumber (LSN), waktu commit, dan `before` bila tersedia.
-- `update` dinilai sebagai evaluasi baru atas record yang sama. Karena itu identitas evaluasi WAJIB memuat posisi sumber, agar `evaluation_id` hasil update tidak sama dengan hasil insert-nya (§5.5).
+- `update` dinilai sebagai evaluasi baru atas record yang sama. Karena itu `evaluation_id` memuat posisi sumber, agar hasil update tidak berbagi id dengan hasil insert-nya (§5.5).
 - `delete` tidak dinilai model. Node `onnx_infer` punya `on_delete: ignore | retract`; `retract` menerbitkan Evaluation Result `status: RETRACTED` yang merujuk evaluasi terakhir record itu, supaya konsumen bisa menarik signal. Penerusan `delete` ke sink (hapus baris tujuan) diatur di §5.8.
 
 **Pengawasan replication slot.** Slot menahan WAL di database sumber selama pipeline tidak membacanya. Pipeline yang mati lama bisa memenuhi disk database pemakai, bertentangan dengan prinsip bahwa Arus tidak boleh mengganggu sistem pemakai.
@@ -219,7 +231,8 @@ Semua source dan sink, termasuk yang bawaan (`kafka`, `cdc`, `file`, `jdbc`, …
 
 **Paket.** Satu plugin = satu JAR dan satu descriptor `arus-plugin.yaml` di dalamnya.
 - Plugin dirujuk dengan `id@version`, mis. `arus.cdc-postgres@1.2.0`. Id ber-namespace seperti signal type ekstensi (§4.1). Versi yang sudah terpasang immutable (P5): perubahan = versi baru.
-- Plugin WAJIB men-*shade* dependensinya sendiri. Yang boleh diambil dari engine hanya **Arus SPI** dan API Flink yang disediakan runtime. Satu job Flink memuat banyak connector dalam satu classloader, dan spike sudah menunjukkan bentroknya: Debezium membawa Jackson lama yang mematahkan Jackson milik engine, dan source CDC diam-diam butuh `flink-connector-base` serta `flink-table-api-java`.
+- Plugin WAJIB men-*shade* dependensinya sendiri (direlokasi ke paket pribadi plugin, mis. `arus.shaded.<plugin>.com.fasterxml.jackson`). Yang boleh diambil dari engine hanya **Arus SPI** dan API Flink yang disediakan runtime. Semua plugin dimuat di classloader job Flink yang sama; Arus tidak memakai classloader per plugin.
+- Arus menyediakan templat build plugin (Maven/Gradle) dengan relokasi yang sudah diatur. Test kit (lihat Uji kesesuaian) WAJIB menolak JAR yang memuat kelas di luar paket pribadinya selain Arus SPI dan API Flink. Satu job Flink memuat banyak connector dalam satu classloader, dan spike sudah menunjukkan bentroknya: Debezium membawa Jackson lama yang mematahkan Jackson milik engine, dan source CDC diam-diam butuh `flink-connector-base` serta `flink-table-api-java`.
 - Engine memverifikasi hash JAR saat dipasang dan sebelum dimuat ke job, sama seperti artefak ONNX (§12).
 
 **Descriptor.**
@@ -926,14 +939,14 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 
 ## Lampiran D: Pertanyaan terbuka
 1. Perlukah jalur inference sinkron (HTTP) di luar stream, mis. untuk validasi saat check-in, atau cukup stream?
-2. Pipeline editor: DAG dikompilasi ke DataStream API (fleksibel) atau Flink SQL (lebih mudah dioptimasi)? Atau campuran per node.
-3. Bahasa node `map`/`filter`: ekspresi SQL, CEL, atau JSONata?
+2. ~~DataStream API atau Flink SQL?~~ Diputuskan: keduanya, per node. Node bawaan di DataStream; pemakai boleh menambah node `sql` (§5.2).
+3. ~~Bahasa ekspresi?~~ Diputuskan: subset ekspresi SQL (§5.2). Evaluator yang bisa disematkan di operator DataStream perlu diuji lewat spike.
 4. Teknologi control plane & UI.
 5. Apakah `signal_merge` otomatis ditambahkan compiler bila ada >1 node penghasil signal, atau eksplisit di DAG?
 6. Evidence ONNX: cukup deviasi dari baseline, atau perlu atribusi model (mis. SHAP dihitung saat training untuk model pohon)?
 7. Kebijakan retensi default signal store, dataset, dan artefak.
 8. ~~Source `cdc`: UPDATE/DELETE dan peringatan replication slot.~~ Diputuskan di §5.6: operasi mengikuti konfigurasi seperti Debezium, dan slot diawasi oleh control plane.
-9. Perlukah `route.revision` masuk ke `evaluation_id`, agar hasil dengan ambang berbeda tidak berbagi id?
+9. ~~`route.revision` di `evaluation_id`?~~ Diputuskan: masuk, bersama posisi sumber. Hasil terkini per (`pipeline@version`, `node_id`, `record_id`) (§5.5).
 10. **Urutan per subject selama snapshot CDC.** Snapshot dibaca per chunk primary key, bukan urutan waktu kejadian, sementara insert baru (D) bisa datang di tengah snapshot (A, B, C). Fitur stateful butuh riwayat subject yang urut dan lengkap.
     Hasil uji spike (`test-snapshot.sh`, 6000 baris snapshot dalam 24 chunk, 1000 insert selama snapshot):
     - Flink CDC **tidak** menyelipkan baris WAL ke tengah snapshot. Baris `op=c` pertama keluar tepat setelah baris snapshot terakhir.
@@ -959,7 +972,7 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - **Konfigurasi.** Kolom event time wajib dideklarasikan di source. Mode ini sebaiknya dipilih per node `onnx_infer` (mis. `snapshot: score | eventtime`), bukan per source.
 11. **Plugin connector (§5.7):**
     - Perlukah connector Flink SQL yang sudah ada (via Table API) bisa dibungkus tanpa menulis kode, cukup descriptor + JAR aslinya? Bentrok dependensi membuat ini berisiko.
-    - Classloader terpisah per plugin, atau cukup kewajiban *shading*?
+    - ~~Classloader terpisah per plugin, atau cukup *shading*?~~ Diputuskan: *shading* wajib, satu classloader per job (§5.7). Classloader per plugin baru dipertimbangkan bila connector penting terbukti tidak bisa di-shade.
     - Kapan plugin node transform dibuka, dan apakah memakai SPI yang sama?
     - Format penanda "snapshot selesai" di SPI (`snapshot.end_marker`), yang dibutuhkan Lampiran D.10 tetapi tidak disediakan Flink CDC.
 12. **Replikasi (§5.8):**
