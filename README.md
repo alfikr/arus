@@ -18,3 +18,4 @@ Spike:
 - [spike/fraud-onnx](spike/fraud-onnx/README.md): tutorial fraud detection Flink + ONNX Runtime + Route via Kafka yang diganti tanpa restart, checkpoint/restore, dan source CDC PostgreSQL, termasuk urutan snapshot, penanda snapshot selesai, dan restore di tengah snapshot
 - [spike/sql-expr](spike/sql-expr/README.md): evaluator ekspresi SQL (Calcite) di operator DataStream, setara dengan Flink SQL
 - [spike/field-protect](spike/field-protect/README.md): biaya enkripsi field sensitif (Tink: AES-GCM, AES-SIV, HMAC), plaintext di checkpoint, dan rotasi kunci
+- [spike/laya-onnx](spike/laya-onnx/README.md): Laya (mmBERT) sebagai model pemilih context lewat ONNX Runtime Java: ekspor, kesetaraan input dan output dengan PyTorch, latensi, kuantisasi

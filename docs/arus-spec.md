@@ -453,6 +453,8 @@ default_contexts: []               # dipakai bila on_uncertain = default
   - Model ini adalah ML context tersendiri. Pilihan jawabannya adalah daftar context di `map`, outputnya `value_kind: category` (§4.1), dan ia dipanggil lewat Route seperti model lain, sehingga bisa diganti tanpa redeploy dan di-pin saat replay.
   - Jawaban yang tidak yakin (`UNCERTAIN`: model abstain, atau prediction set berisi lebih dari satu context saat hanya satu yang boleh dipilih) mengikuti `on_uncertain`.
   - Gagal atau timeout diperlakukan sama dengan tidak yakin.
+  - **Biaya.** Model teks berbasis transformer mahal: ±0,28 core-detik per record pendek untuk encoder seukuran mmBERT-base, dua orde di atas model tabular, dan tidak turun dengan batching (spike `laya-onnx`). Karena itu jalur ini hanya untuk porsi kecil record. Runtime WAJIB memanggil model secara async dengan antrean berkapasitas tetap. Record yang tidak mendapat tempat di antrean, atau melewati timeout, diperlakukan sebagai tidak yakin. Model ini tidak boleh menahan jalur key.
+  - Session model dimuat sekali per TaskManager dan dipakai bersama semua subtask (±1,2 GiB per session untuk model di atas). Release baru dimuat di latar belakang sebelum Route berpindah.
 - `unmatched_port`: tanpa model. Record langsung keluar lewat port `unmatched`. Pipeline yang semua record-nya punya key memakai ini.
 
 **Port dan pemeriksaan compiler.**
@@ -460,7 +462,7 @@ default_contexts: []               # dipakai bila on_uncertain = default
 - Node `onnx_infer` di belakang port sebuah context WAJIB memakai Route yang melayani context itu (§6.5).
 - Pilihan jawaban model pemilih context WAJIB sama dengan daftar context di `map`. Gerbang kompatibilitas Route (§7.3) menolak release dengan pilihan jawaban yang berbeda.
 - Compiler WAJIB menolak pipeline bila port `unmatched` tidak tersambung.
-- Editor menyediakan uji kering atas sampel data: sebaran per context, porsi record lewat jalur key vs model, dan jumlah `unmatched`.
+- Editor menyediakan uji kering atas sampel data: sebaran per context, porsi record lewat jalur key vs model, jumlah `unmatched`, dan perkiraan kebutuhan CPU jalur model pada rate sumber.
 
 **Penggabungan.** `signal_merge` di belakang dispatch WAJIB memakai hasil dispatch sebagai daftar context yang diharapkan untuk record itu:
 - context yang terpilih tetapi tidak menghasilkan signal tampil sebagai `NOT_EVALUATED`;
@@ -607,7 +609,8 @@ CANDIDATE ─▶ VALIDATED ─▶ RELEASED ─▶ DEPRECATED ─▶ RETIRED
 **Release eksternal.** Release BOLEH dibuat di luar arus-trainer, mis. classifier teks dari Laya untuk pemilih context (§5.9), dengan syarat yang sama dengan release bawaan:
 - artefaknya ONNX (P7). Model yang hanya berjalan di PyTorch atau framework lain TIDAK BOLEH dimuat di data plane;
 - manifest lengkap sesuai tabel di atas, dengan context version-nya;
-- uji kesetaraan output framework asal vs ONNX pada sampel acuan;
+- uji kesetaraan output framework asal vs ONNX pada sampel acuan, atas nilai mentah (logit atau skor) dengan toleransi, bukan hanya label. Ekspor yang salah bisa tetap memberi label sama sambil menggeser probabilitas (spike `laya-onnx`: exporter TorchScript menggeser logit sampai 2,4);
+- untuk model teks, langkah penyusun input ikut di artefak dan di uji kesetaraan: `tokenizer.json`, template pertanyaan yang sudah di-tokenisasi, dan aturan serialisasi input. Uji kesetaraan mencakup token id yang dihasilkan runtime, bukan hanya output model;
 - assessment dijalankan Arus atas dataset version milik context itu, bukan hanya angka dari pembuatnya.
 
 Release eksternal masuk sebagai `CANDIDATE` dan menjalani lifecycle yang sama.
@@ -972,7 +975,7 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 | Data plane | Apache Flink (DataStream + Table API) | dikunci |
 | CDC | Flink CDC connectors | kandidat |
 | Inference | ONNX Runtime (Java API di operator Flink) | dikunci |
-| Model pemilih context (record tanpa key, §5.9) | [Laya](https://github.com/NandhaKishorM/laya), encoder klasik yang diekspor ke ONNX. Engine vega (pembaca LLM) tidak dipakai di data plane selama hanya berjalan di PyTorch (P7). | kandidat, perlu spike |
+| Model pemilih context (record tanpa key, §5.9) | [Laya](https://github.com/NandhaKishorM/laya), encoder klasik yang diekspor ke ONNX. Engine vega (pembaca LLM) tidak dipakai di data plane selama hanya berjalan di PyTorch (P7). | kandidat; spike `laya-onnx`: setara di ONNX Runtime Java, tetapi ±0,28 core-detik per record |
 | Training | sklearn + `skl2onnx`, worker Python | dikunci |
 | Registry | PostgreSQL | kandidat |
 | Object storage | S3-compatible (MinIO) | kandidat |
@@ -1049,7 +1052,11 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - Pindah domain (mis. reorganisasi tim): didukung, atau buat ulang?
 14. **Context dispatch (§5.9):**
     - ~~Output kategori dan perubahan dispatch tanpa redeploy.~~ Diputuskan: `value_kind: category` (§4.4); pemetaan key ikut versi pipeline, model pemilih context berganti hot lewat Route.
-    - Laya sebagai model pemilih context: ekspor encoder ke ONNX, kesetaraan output dengan PyTorch, dan latensi per record di CPU lewat ONNX Runtime Java belum diuji.
+    - ~~Laya sebagai model pemilih context: ekspor ke ONNX, kesetaraan, dan latensi.~~ Diuji (spike `laya-onnx`): ekspor dengan exporter dynamo setara (selisih logit 3,7·10⁻⁵), input bisa disusun di Java identik dengan Python, tetapi biayanya ±0,28 core-detik per record pendek (12–14 record/dtk per mesin 8 core). Persyaratannya masuk §5.9 dan §6.4.
+    - **Anggaran jalur model.** Berapa rate record tanpa key yang harus dilayani? Bila lebih dari beberapa puluh per detik, Laya seukuran mmBERT-base terlalu mahal. Pilihannya:
+        - batasi jalur model per pipeline (antrean penuh → `UNCERTAIN`) dan terima porsi `unmatched` yang lebih besar;
+        - model pemilih yang lebih kecil, mis. distilasi ke encoder beberapa layer atau classifier di atas embedding, dengan akurasi yang belum diketahui;
+        - kuantisasi. Int8 dinamis merusak encoder (argmax sama hanya 2–4 dari 19); kuantisasi statis dengan kalibrasi dan fp16 belum diuji.
     - Label untuk menilai dan melatih ulang model pemilih context ("context mana yang benar"): dari mana dikumpulkan?
 15. **Perlindungan field (§5.10):**
     - Teks bebas (deskripsi, keluhan) bisa memuat NIK atau nomor kartu di dalam kalimat. Mengenkripsi seluruh field membuat model teks (mis. Laya) tidak bisa membacanya. Perlukah redaksi pola atau detektor PII di source, dan bagaimana menangani redaksi yang terlewat?
