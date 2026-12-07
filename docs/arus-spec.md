@@ -165,7 +165,7 @@ Signal ber-`value_kind: category` menyatakan **kelas** record, mis. kategori mer
 - isinya satu query Flink SQL atas port input-nya; schema output diturunkan dari query dan diperiksa seperti port lain;
 - node `sql` tanpa state (filter, proyeksi) tidak punya batasan tambahan;
 - node `sql` dengan state (join, agregasi, `OVER`) memakai UID yang dibuat planner Flink, bukan dari `node_id`. Mengubah query-nya bisa membuat state node itu hilang saat restore. *Compiled plan* di-pin per versi pipeline, dan editor WAJIB memperingatkan saat query node stateful berubah;
-- field terlindungi (§5.10) masuk sebagai ciphertext bertipe `BYTES`, dan compiler menolak query yang memakainya selain diteruskan (dan cek kesamaan untuk mode `deterministic` dan `token`).
+- field terlindungi (§5.10) masuk sebagai ciphertext bertipe `BYTES` (kecuali mode `redact`, yang tetap teks biasa), dan compiler menolak query yang memakainya selain diteruskan (dan cek kesamaan untuk mode `deterministic` dan `token`).
 
 **Ekspresi.** Semua ekspresi di pipeline (`map`, `filter`, `validate`, `derive` di §5.10) memakai **subset ekspresi SQL**, sintaks yang sama dengan node `sql`, sehingga pemakai cukup belajar satu bahasa. Ekspresi dievaluasi di dalam operator Arus, bukan oleh planner Flink, sehingga bisa dipakai juga di operator source dan sink. Subsetnya:
 - hanya fungsi deterministik; tidak boleh ada waktu sistem (`CURRENT_TIMESTAMP`, `NOW()`), angka acak, subquery, atau akses ke luar record;
@@ -213,14 +213,16 @@ Node signal bawaan BOLEH dikonfigurasi untuk meneruskan record (dengan signal te
   snapshot:
     mode: eventtime                  # score | eventtime
     buffer: { max_records_per_subject: 10000 }
+    allowed_lateness: 0s             # bawaan 0
 ```
 - `score` menilai baris snapshot apa adanya, sesuai urutan datangnya. Mode ini cocok untuk model tanpa fitur riwayat.
 - `eventtime` menahan record per subject sampai snapshot selesai, mengurutkannya menurut event time, lalu melepasnya sampai progres WAL. Baris yang lebih lama dari waktu mulai snapshot hanya mengisi state; yang lebih baru dinilai, apa pun `op`-nya. Dasar keputusan ini ada di Lampiran D.10.
 - `eventtime` mensyaratkan kolom event time yang dideklarasikan di source (`event_time`, §5.7) dan connector yang menjanjikan `snapshot.end_marker`. Compiler menolak bila salah satunya tidak ada.
 - Node dengan fitur riwayat di belakang source yang membaca snapshot WAJIB menyebut `snapshot.mode` secara eksplisit; tidak ada nilai bawaan. Memilih `score` diizinkan, tetapi editor memperingatkan bahwa riwayat subject bisa tidak urut (§5.7).
+- **Keterlambatan.** Pelepasan record mengandaikan urutan commit di log perubahan mengikuti event time. Bila sumbernya tidak menjamin itu (mis. jam aplikasi yang berbeda-beda), `allowed_lateness` menahan pelepasan sampai progres sumber dikurangi nilai itu. Record yang tetap datang setelah record subject yang lebih baru sudah dilepas dinilai dengan `subject_state.history = partial` dan dihitung di metrik `snapshot_late_records_total{node_id}`.
 - **Buffer penuh.** Bila buffer satu subject mencapai `max_records_per_subject`, record tertua di buffer itu dilepas tanpa menunggu penanda: diurutkan di dalam buffer lalu dinilai, dengan provenance `subject_state.history = partial` (§8.5). Job tidak gagal. Kejadian ini dihitung di metrik `snapshot_buffer_overflow_total{node_id}`.
 
-`signal_merge`: menggabungkan signal dari beberapa node atas `record_id` yang sama menjadi satu Evaluation Result dengan summary. Strategi per signal type: `max` (bawaan), `weighted_mean`, `priority`, `any_active`/`all_active` (boolean). Registry WAJIB menolak penggabungan `probability` dengan `score` tanpa kalibrasi. Di belakang `context_dispatch`, daftar signal yang diharapkan mengikuti context yang terpilih (§5.9). Strategi penggabungan tidak berlaku untuk signal `category`: signal itu diteruskan apa adanya, dan dua node yang menerbitkan type kategori yang sama atas satu record ditolak compiler.
+`signal_merge`: menggabungkan signal dari beberapa node atas `record_id` yang sama menjadi satu Evaluation Result dengan summary. Strategi per signal type: `max` (bawaan), `weighted_mean`, `priority`, `any_active`/`all_active` (boolean). Registry WAJIB menolak penggabungan `probability` dengan `score` tanpa kalibrasi. Di belakang `context_dispatch`, daftar signal yang diharapkan mengikuti context yang terpilih (§5.9). Bila lebih dari satu node penghasil signal mengalir ke sink yang sama tanpa `signal_merge` eksplisit, compiler menambahkannya otomatis dengan strategi bawaan. Node tambahan itu tetap tampil di DAG editor, dan strateginya bisa diubah di sana; aturan penolakan di atas tetap berlaku. Strategi penggabungan tidak berlaku untuk signal `category`: signal itu diteruskan apa adanya, dan dua node yang menerbitkan type kategori yang sama atas satu record ditolak compiler.
 
 ### 5.5 Identitas & semantik pengiriman
 - `record_id`: diambil dari field yang dikonfigurasi di source, atau dibangkitkan deterministik dari (source, partisi, offset).
@@ -302,6 +304,7 @@ Ketiganya WAJIB bisa diturunkan ulang setelah restore, sehingga tidak bergantung
 - Debezium baru mengirim heartbeat setelah ada pesan WAL sejak streaming dimulai. Karena itu plugin melakukan upsert berkala ke tabel heartbeat (resource `heartbeat_table`) yang ada di publication tetapi tidak ditangkap.
 - `pg_logical_emit_message` TIDAK BOLEH dipakai untuk itu: pesan tanpa tabel di jendela backfill chunk membuat Flink CDC 3.4 gagal (NPE).
 - Akibatnya, `end_marker: true` di Postgres membutuhkan izin tulis ke satu tabel kecil di database sumber. `probe` WAJIB memeriksanya.
+- Izin itu wajib bila penanda dipakai. Bila izin tidak ada, `probe` gagal untuk `end_marker`, dan compiler menolak node `snapshot.mode: eventtime` di belakang source itu (§5.4). Pemakai tetap bisa memilih `score`, dengan peringatan editor.
 - Hasil uji spike ada di Lampiran D.10.
 
 Capability sink: `delivery: exactly_once | idempotent_upsert | at_least_once`, `upsert_key`, `operations: [upsert, delete]`, `schema_evolution: none | add_column`. Pemakaiannya untuk replikasi diatur di §5.8.
@@ -440,6 +443,7 @@ when_no_key:                       # key kosong atau nilainya tidak ada di map
   model:
     route: context-route           # model pemilih context, mis. Laya (Lampiran A)
     input: description             # field teks yang dibaca model
+    capacity: { max_in_flight: 16, timeout: 2s }   # antrean penuh atau timeout = tidak yakin
   on_uncertain: unmatched_port     # unmatched_port | default
 default_contexts: []               # dipakai bila on_uncertain = default
 ```
@@ -453,7 +457,8 @@ default_contexts: []               # dipakai bila on_uncertain = default
   - Model ini adalah ML context tersendiri. Pilihan jawabannya adalah daftar context di `map`, outputnya `value_kind: category` (§4.1), dan ia dipanggil lewat Route seperti model lain, sehingga bisa diganti tanpa redeploy dan di-pin saat replay.
   - Jawaban yang tidak yakin (`UNCERTAIN`: model abstain, atau prediction set berisi lebih dari satu context saat hanya satu yang boleh dipilih) mengikuti `on_uncertain`.
   - Gagal atau timeout diperlakukan sama dengan tidak yakin.
-  - **Biaya.** Model teks berbasis transformer mahal: ±0,28 core-detik per record pendek untuk encoder seukuran mmBERT-base, dua orde di atas model tabular, dan tidak turun dengan batching (spike `laya-onnx`). Karena itu jalur ini hanya untuk porsi kecil record. Runtime WAJIB memanggil model secara async dengan antrean berkapasitas tetap. Record yang tidak mendapat tempat di antrean, atau melewati timeout, diperlakukan sebagai tidak yakin. Model ini tidak boleh menahan jalur key.
+  - **Biaya.** Model teks berbasis transformer mahal: ±0,28 core-detik per record pendek untuk encoder seukuran mmBERT-base, dua orde di atas model tabular, dan tidak turun dengan batching (spike `laya-onnx`). Karena itu jalur ini hanya untuk porsi kecil record. Runtime WAJIB memanggil model secara async dengan antrean berkapasitas tetap (`capacity`). Record yang tidak mendapat tempat di antrean, atau melewati timeout, diperlakukan sebagai tidak yakin dan dihitung di metrik `context_dispatch_model_skipped_total{node_id, reason}`. Model ini tidak boleh menahan jalur key.
+  - Kapasitas adalah batas yang disengaja, bukan target yang dikejar dengan menambah mesin. Bila porsi record yang terlewat terlalu besar, jalan keluarnya model pemilih yang lebih kecil atau lebih banyak record yang membawa key.
   - Session model dimuat sekali per TaskManager dan dipakai bersama semua subtask (±1,2 GiB per session untuk model di atas). Release baru dimuat di latar belakang sebelum Route berpindah.
 - `unmatched_port`: tanpa model. Record langsung keluar lewat port `unmatched`. Pipeline yang semua record-nya punya key memakai ini.
 
@@ -463,6 +468,11 @@ default_contexts: []               # dipakai bila on_uncertain = default
 - Pilihan jawaban model pemilih context WAJIB sama dengan daftar context di `map`. Gerbang kompatibilitas Route (§7.3) menolak release dengan pilihan jawaban yang berbeda.
 - Compiler WAJIB menolak pipeline bila port `unmatched` tidak tersambung.
 - Editor menyediakan uji kering atas sampel data: sebaran per context, porsi record lewat jalur key vs model, jumlah `unmatched`, dan perkiraan kebutuhan CPU jalur model pada rate sumber.
+
+**Label pemilih context.** Label "context mana yang benar" dikumpulkan dari perutean manual:
+- Record yang keluar lewat `unmatched`, termasuk yang tidak yakin, masuk antrean tinjauan di control plane. Operator memilih context-nya, dan pilihan itu menjadi feedback (§10.2) untuk signal kategori pemilih context.
+- Karena label dari antrean ini hanya berisi kasus sulit, sebagian kecil record yang dirutekan model juga diambil acak untuk ditinjau. Tanpa itu, assessment hanya mengukur kasus sulit dan tidak bisa menghitung akurasi keseluruhan.
+- Context yang dipilih operator tidak mengubah record yang sudah lewat. Record itu dievaluasi ulang hanya lewat replay (§10.1) bila diminta.
 
 **Penggabungan.** `signal_merge` di belakang dispatch WAJIB memakai hasil dispatch sebagai daftar context yang diharapkan untuk record itu:
 - context yang terpilih tetapi tidak menghasilkan signal tampil sebagai `NOT_EVALUATED`;
@@ -491,6 +501,7 @@ source:
       nik:         { mode: deterministic }
       phone:       { mode: token }         # tidak pernah didekripsi
       password:    { mode: drop }
+      complaint:   { mode: redact, patterns: [nik, card, email, phone] }   # teks bebas
     derive:                                # dihitung dari plaintext sebelum enkripsi
       card_bin: "substr(card_number, 0, 6)"
 sink:
@@ -505,11 +516,18 @@ sink:
 | `randomized` (bawaan) | AEAD bernonce 192 bit (XChaCha20-Poly1305 atau XAES-256-GCM): nilai sama menghasilkan ciphertext berbeda | diteruskan, cek null, `decrypt` di sink |
 | `deterministic` | AES-SIV: nilai sama menghasilkan ciphertext sama, dan bisa didekripsi | seperti `randomized`, ditambah cek kesamaan, `subject_key`, key `context_dispatch`, dedup, join |
 | `token` | HMAC-SHA256: nilai sama menghasilkan token sama, ukuran tetap 37 B, **tidak bisa didekripsi** | seperti `deterministic`, kecuali `decrypt`; sink selalu menerima token |
+| `redact` | teks bebas dengan pola PII diganti penanda (`[NIK]`, `[CARD]`, `[EMAIL]`, `[PHONE]`) | seperti field biasa, termasuk dibaca model teks; lihat **Redaksi** di bawah |
 | `drop` | field dibuang | tidak ada; field tidak pernah masuk pipeline |
 
 `deterministic` dan `token` membocorkan kesamaan nilai (dua record dengan NIK sama terlihat sama). Karena itu keduanya harus dipilih eksplisit per field. Pilih `token` bila field cukup dicocokkan dan tidak perlu dibaca kembali di sink mana pun.
 
 AES-GCM dengan nonce acak 96 bit tidak dipakai untuk `randomized`: batasnya ±2³² enkripsi per kunci (NIST SP 800-38D), yang tercapai dalam hitungan jam pada throughput tinggi, sementara rotasi berdasarkan jumlah pemakaian butuh hitungan bersama antar-subtask. Nonce 192 bit praktis tanpa batas per kunci.
+
+**Redaksi.** Field teks bebas (deskripsi, keluhan) bisa memuat NIK atau nomor kartu di dalam kalimat. Mengenkripsinya membuat model teks tidak bisa membacanya, sedangkan membiarkannya membocorkan PII. Mode `redact` mengganti pola PII di dalam teks dan membiarkan sisanya terbaca.
+- Pola bawaan: `nik` (16 digit), `card` (13–19 digit yang lolos cek Luhn, dengan atau tanpa pemisah), `email`, dan `phone` (format Indonesia dan internasional). Pola tambahan didaftarkan di katalog schema sumber.
+- Redaksi terjadi di operator source, di tempat yang sama dengan enkripsi, sehingga teks asli tidak menyeberang jaringan atau masuk state.
+- **Redaksi bersifat upaya terbaik.** Pola tidak menangkap semua bentuk (NIK yang ditulis terpisah spasi, nomor yang dieja dengan kata). Field `redact` TIDAK BOLEH dianggap setara field terenkripsi: ia boleh masuk dataset dan signal store sebagai teks.
+- Control plane menjalankan audit sampel berkala atas nilai hasil redaksi dengan detektor yang lebih luas. Temuan dilaporkan ke pemilik katalog dan menjadi dasar menambah pola. Jumlah penggantian per pola dihitung di metrik `redact_matches_total{field, pattern}`.
 
 **Di mana enkripsi terjadi.** Runtime Arus membungkus output plugin source dan melindungi field di **operator yang sama**, sebelum record diserialisasi. Dengan begitu plaintext tidak pernah menyeberang jaringan antar-operator dan tidak pernah masuk state atau checkpoint.
 - Kode plugin source sendiri tetap melihat plaintext. Itu tidak bisa dihindari, dan karena itu hanya admin yang boleh memasang plugin (§5.7).
@@ -517,7 +535,7 @@ AES-GCM dengan nonce acak 96 bit tidak dipakai untuk `randomized`: batasnya ±2�
 
 **Siapa yang menandai.** Field sensitif ditandai di **katalog schema per sumber** (tabel atau topik) yang dikelola control plane, bukan per pipeline. Dengan begitu tidak ada pipeline baru yang lupa menandainya.
 - Setiap pipeline yang membaca sumber itu mewarisi tanda dan modenya.
-- `protect.fields` di pipeline hanya boleh **menambah** field atau **memperketat** mode (`deterministic` → `token`, `deterministic` → `randomized`, mode apa pun → `drop`). Menghapus tanda atau melonggarkan mode di pipeline ditolak compiler.
+- `protect.fields` di pipeline hanya boleh **menambah** field atau **memperketat** mode (`redact` → mode enkripsi apa pun, `deterministic` → `token`, `deterministic` → `randomized`, mode apa pun → `drop`). Menghapus tanda atau melonggarkan mode di pipeline ditolak compiler.
 - Mengubah tanda di katalog membutuhkan peran khusus (§12) dan diaudit, seperti `decrypt`.
 - Kolom baru yang muncul dari perubahan schema sumber dan belum ditinjau di katalog ditandai `unreviewed`. Editor memperingatkan sampai kolom itu ditinjau.
 
@@ -635,6 +653,9 @@ Release eksternal masuk sebagai `CANDIDATE` dan menjalani lifecycle yang sama.
 **Berbagi model antar-domain.** `MODEL.visibility` bernilai `domain` (bawaan) atau `shared`.
 - Release dari model `shared` boleh menjadi target route di domain lain, dengan syarat route itu melayani context version yang sama dengan release. Context-nya tetap milik domain asal.
 - Release membawa baseline evidence yang diturunkan dari data latih, dan evidence itu ikut keluar di signal (§8.3). Mengubah model menjadi `shared` WAJIB dikonfirmasi dengan peringatan itu, dan diaudit.
+- Hanya model yang bisa `shared`. ML context dan feature set selalu milik satu domain. Route domain lain yang menargetkan release model `shared` merujuk context version asalnya secara baca-saja: domain itu tidak bisa mengubah context, membentuk dataset, atau melatih model untuknya.
+- Route selalu satu domain dengan pipeline yang memakainya. Pipeline hanya boleh merujuk route di domainnya sendiri.
+- Pindah domain tidak didukung. Entitas dibuat ulang di domain baru (salin definisi), dan riwayat serta lineage lama tetap di domain asal.
 
 ---
 
@@ -797,6 +818,10 @@ Aditif → minor. Ubah makna/hapus field → major; dua major didukung paralel s
 
 Aturan:
 - Entitas yang dirujuk evaluasi tersimpan tidak dihapus fisik; status `retired`.
+- Retensi bawaan, bisa diubah per domain:
+    - signal store: 90 hari;
+    - dataset version yang dirujuk release, dengan status apa pun: disimpan selama release itu ada (P4);
+    - artefak release: mengikuti retensi audit.
 - Semua perubahan registry diaudit.
 
 ### 9.1 Model registry
@@ -906,7 +931,7 @@ Aturan:
 - Hasil replay ditulis ke sink terpisah, tidak menimpa signal asli.
 
 ### 10.2 Feedback
-- Masuk lewat source `feedback`: `{ evaluation_id | record_id, signal_type?, truth: POSITIVE | NEGATIVE | UNKNOWN, source, at }`.
+- Masuk lewat source `feedback`: `{ evaluation_id | record_id, signal_type?, truth: POSITIVE | NEGATIVE | UNKNOWN, source, at }`. Untuk signal kategori (§4.4), `truth` berisi nilai kategori yang benar, mis. context hasil perutean manual (§5.9).
 - Dipakai saat membentuk dataset version berikutnya (label untuk `SUSPECT`). Engine tidak bergantung padanya untuk beroperasi.
 
 ---
@@ -964,7 +989,7 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 | Upgrade pipeline | Via savepoint; state node dengan `node_id` sama dipertahankan. |
 | Latensi | Anggaran per node inference (timeout); kelas latensi per pipeline. |
 | Observabilitas | Per pipeline/node/route/release/signal: throughput, lag, latensi, error, distribusi skor, laju ACTIVE, drift fitur vs baseline, kesepakatan shadow vs active. |
-| Privasi | Minimisasi data di evidence/provenance; retensi signal store dikonfigurasi. Field sensitif tidak pernah terbaca oleh node ML, state, atau dataset (§5.10). Keputusan berdampak signifikan bagi orang tetap milik konsumen (mis. UU PDP Pasal 10). |
+| Privasi | Minimisasi data di evidence/provenance; retensi signal store dikonfigurasi. Field sensitif tidak pernah terbaca oleh node ML, state, atau dataset (§5.10). Teks bebas dibaca hanya setelah redaksi pola PII, yang bersifat upaya terbaik dan diaudit sampel. Keputusan berdampak signifikan bagi orang tetap milik konsumen (mis. UU PDP Pasal 10). |
 
 ---
 
@@ -1001,7 +1026,7 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 | API evaluasi sinkron | **Ditinggalkan** dari v0.1 (lihat pertanyaan terbuka) |
 
 ## Lampiran D: Pertanyaan terbuka
-1. Perlukah jalur inference sinkron (HTTP) di luar stream, mis. untuk validasi saat check-in, atau cukup stream?
+1. ~~Perlukah jalur inference sinkron (HTTP) di luar stream?~~ Ditunda sesudah v1: v1 cukup stream.
 2. ~~DataStream API atau Flink SQL?~~ Diputuskan: keduanya, per node. Node bawaan di DataStream; pemakai boleh menambah node `sql` (§5.2).
 3. ~~Bahasa ekspresi?~~ Diputuskan: subset ekspresi SQL (§5.2). **Terbukti di spike** `spike/sql-expr`, memakai Calcite `calcite-core` tanpa planner Flink:
     - Ekspresi dikompilasi sekali ke bytecode (6–20 ms) dan dievaluasi 25–120 ns per record di dalam operator DataStream.
@@ -1010,9 +1035,9 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - Runtime Calcite **tidak** otomatis sama dengan Flink SQL. `CAST(DOUBLE AS DECIMAL)` memotong di Calcite tetapi membulatkan di Flink (9.941/20.000 nilai berbeda), sehingga evaluator menulis ulang fungsi yang berbeda ke semantik Flink. Uji kesetaraan menjadi gerbang wajib *allow-list* fungsi (§5.2).
     - Sisa pekerjaan: allow-list lengkap, zona waktu (`TIMESTAMP_LTZ`), tipe bersarang, dan perilaku error runtime (signal `INVALID` atau job gagal; lihat D.16).
 4. Teknologi control plane & UI.
-5. Apakah `signal_merge` otomatis ditambahkan compiler bila ada >1 node penghasil signal, atau eksplisit di DAG?
-6. Evidence ONNX: cukup deviasi dari baseline, atau perlu atribusi model (mis. SHAP dihitung saat training untuk model pohon)?
-7. Kebijakan retensi default signal store, dataset, dan artefak.
+5. ~~Apakah `signal_merge` otomatis ditambahkan compiler, atau eksplisit di DAG?~~ Diputuskan (§5.4): otomatis, tetapi tampil di DAG dan strateginya bisa diubah.
+6. ~~Evidence ONNX: deviasi dari baseline atau atribusi model?~~ Ditunda sesudah v1: v1 memakai deviasi dari baseline; atribusi (mis. SHAP untuk model pohon) menyusul.
+7. ~~Kebijakan retensi default.~~ Diputuskan (§9): signal store 90 hari, dataset version yang dirujuk release disimpan selama release itu ada, artefak mengikuti retensi audit; semua bisa diubah per domain.
 8. ~~Source `cdc`: UPDATE/DELETE dan peringatan replication slot.~~ Diputuskan di §5.6: operasi mengikuti konfigurasi seperti Debezium, dan slot diawasi oleh control plane.
 9. ~~`route.revision` di `evaluation_id`?~~ Diputuskan: masuk, bersama posisi sumber. Hasil terkini per (`pipeline@version`, `node_id`, `record_id`) (§5.5).
 10. **Urutan per subject selama snapshot CDC.** Snapshot dibaca per chunk primary key, bukan urutan waktu kejadian, sementara insert baru (D) bisa datang di tengah snapshot (A, B, C). Fitur stateful butuh riwayat subject yang urut dan lengkap.
@@ -1036,30 +1061,29 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
     - ~~**Penanda yang andal.**~~ **Terbukti di spike** (`test-snapshot-end.sh`), kontraknya di §5.7 `snapshot.end_marker`. Tanpa penanda, tabel idle melepas 0 dari 6000 baris. Dengan heartbeat fase stream dan tabel heartbeat, 6000 dari 6000 dilepas, dan penanda datang 1,57 dtk setelah baris snapshot terakhir.
     - ~~**Restore di tengah snapshot.**~~ **Terbukti di spike**, tanpa checkpoint status penanda. Kill -9 di tengah snapshot lalu restore menghasilkan 7000 dari 7000 baris (dengan insert selama snapshot dan selama job mati) dan 6000 dari 6000 (tabel idle), tanpa duplikat, tanpa yang hilang, dan tanpa record tidak berurutan dalam 3 run berturut-turut. Uji ini menemukan bahwa progres WAL harus disiarkan ke semua subtask. Bila tidak, subtask yang belum menerima baris WAL setelah restore menganggap sumber idle dan melepas terlalu dini (§5.7 butir 2).
     - ~~**Batas memori.**~~ Diputuskan (§5.4): batas per subject. Saat penuh, record tertua dilepas dengan `history = partial`, dan job tidak gagal.
-    - **Asumsi urutan.** Progres WAL mengandaikan urutan commit mengikuti event time. Bila tidak, perlu *allowed lateness*.
+    - ~~**Asumsi urutan.**~~ Diputuskan (§5.4): `allowed_lateness` opsional, bawaan 0. Record yang tetap terlambat dinilai dengan `history = partial`.
+    - ~~**Izin tulis tabel heartbeat.**~~ Diputuskan (§5.7): wajib bila `end_marker` dipakai. Tanpa izin, `probe` gagal dan `snapshot.mode: eventtime` ditolak; `score` tetap bisa dipilih.
     - ~~**Konfigurasi.**~~ Diputuskan (§5.4): `snapshot.mode: score | eventtime` per node `onnx_infer`, wajib eksplisit untuk node dengan fitur riwayat. Kolom event time wajib dideklarasikan di source.
 11. **Plugin connector (§5.7):**
-    - Perlukah connector Flink SQL yang sudah ada (via Table API) bisa dibungkus tanpa menulis kode, cukup descriptor + JAR aslinya? Bentrok dependensi membuat ini berisiko.
+    - ~~Membungkus connector Flink SQL tanpa kode.~~ Ditunda sesudah v1: risiko bentrok dependensi besar.
     - ~~Classloader terpisah per plugin, atau cukup *shading*?~~ Diputuskan: *shading* wajib, satu classloader per job (§5.7). Classloader per plugin baru dipertimbangkan bila connector penting terbukti tidak bisa di-shade.
-    - Kapan plugin node transform dibuka, dan apakah memakai SPI yang sama?
+    - ~~Kapan plugin node transform dibuka?~~ Ditunda sesudah v1.
     - ~~Format penanda "snapshot selesai" di SPI.~~ Semantiknya ditetapkan di §5.7: penanda per subtask, progres dan "sudah menyusul" sebagai watermark. Bentuk Java-nya di Arus SPI masih perlu ditulis.
 12. **Replikasi (§5.8):**
-    - Snapshot awal ke tujuan lewat upsert JDBC baris per baris bisa lambat untuk tabel besar. Perlukah mode muat massal (mis. `COPY`/`LOAD DATA`) khusus fase snapshot?
-    - Perlukah pemeriksaan konsistensi sumber–tujuan (jumlah baris atau checksum per rentang key) sebagai fitur bawaan?
+    - ~~Mode muat massal untuk snapshot awal.~~ Ditunda sesudah v1, sampai ada tabel besar yang nyata.
+    - ~~Pemeriksaan konsistensi sumber–tujuan.~~ Ditunda sesudah v1. Bila dibuat: checksum per rentang key, sebagai fitur opsional.
 13. **Domain dan berbagi lintas domain (§6.5, §9.1):**
-    - Bolehkah feature set dan ML context juga `shared`, atau hanya model?
-    - Bolehkah pipeline di domain B memakai route milik domain A, atau route selalu satu domain dengan pipeline-nya?
-    - Pindah domain (mis. reorganisasi tim): didukung, atau buat ulang?
+    - ~~Bolehkah feature set dan ML context juga `shared`?~~ Diputuskan (§6.5): hanya model.
+    - ~~Bolehkah pipeline memakai route domain lain?~~ Diputuskan (§6.5): tidak; route selalu satu domain dengan pipeline-nya.
+    - ~~Pindah domain?~~ Diputuskan (§6.5): tidak didukung; buat ulang di domain baru.
 14. **Context dispatch (§5.9):**
     - ~~Output kategori dan perubahan dispatch tanpa redeploy.~~ Diputuskan: `value_kind: category` (§4.4); pemetaan key ikut versi pipeline, model pemilih context berganti hot lewat Route.
     - ~~Laya sebagai model pemilih context: ekspor ke ONNX, kesetaraan, dan latensi.~~ Diuji (spike `laya-onnx`): ekspor dengan exporter dynamo setara (selisih logit 3,7·10⁻⁵), input bisa disusun di Java identik dengan Python, tetapi biayanya ±0,28 core-detik per record pendek (12–14 record/dtk per mesin 8 core). Persyaratannya masuk §5.9 dan §6.4.
-    - **Anggaran jalur model.** Berapa rate record tanpa key yang harus dilayani? Bila lebih dari beberapa puluh per detik, Laya seukuran mmBERT-base terlalu mahal. Pilihannya:
-        - batasi jalur model per pipeline (antrean penuh → `UNCERTAIN`) dan terima porsi `unmatched` yang lebih besar;
-        - model pemilih yang lebih kecil, mis. distilasi ke encoder beberapa layer atau classifier di atas embedding, dengan akurasi yang belum diketahui;
-        - kuantisasi. Int8 dinamis merusak encoder (argmax sama hanya 2–4 dari 19); kuantisasi statis dengan kalibrasi dan fp16 belum diuji.
-    - Label untuk menilai dan melatih ulang model pemilih context ("context mana yang benar"): dari mana dikumpulkan?
+    - ~~**Anggaran jalur model.**~~ Diputuskan (§5.9): jalur model dibatasi per node (`capacity`); antrean penuh atau timeout menjadi tidak yakin dan keluar lewat `unmatched`. Model lebih kecil (distilasi) atau kuantisasi statis/fp16 baru dikerjakan bila ada kebutuhan rate yang nyata; int8 dinamis sudah terbukti merusak encoder.
+    - ~~Label untuk model pemilih context.~~ Diputuskan (§5.9): dari perutean manual record `unmatched`, ditambah sampel acak record yang dirutekan model, sebagai feedback (§10.2).
 15. **Perlindungan field (§5.10):**
-    - Teks bebas (deskripsi, keluhan) bisa memuat NIK atau nomor kartu di dalam kalimat. Mengenkripsi seluruh field membuat model teks (mis. Laya) tidak bisa membacanya. Perlukah redaksi pola atau detektor PII di source, dan bagaimana menangani redaksi yang terlewat?
+    - ~~PII di dalam teks bebas.~~ Diputuskan (§5.10): mode `redact` mengganti pola PII di operator source. Redaksi bersifat upaya terbaik; yang terlewat ditangani audit sampel, bukan dijamin.
+    - Detektor PII berbasis model (NER) sebagai pengganti atau pelengkap pola: belum diuji, termasuk biayanya per record.
     - ~~Siapa yang menandai field sensitif?~~ Diputuskan (§5.10): katalog schema per sumber. Pipeline hanya boleh menambah atau memperketat.
     - ~~**Algoritma `randomized`.**~~ Diputuskan (§5.10): AEAD bernonce 192 bit (XChaCha20-Poly1305 atau XAES-256-GCM). AES-GCM bernonce 96 bit ditolak karena batas ±2³² enkripsi per kunci tercapai dalam ±6 jam pada 100 ribu record/dtk dengan 2 field.
     - ~~**Rotasi kunci `deterministic`.**~~ Diputuskan (§5.10): kunci berumur panjang, dirotasi hanya lewat versi pipeline baru dengan state ditokenisasi ulang. Tidak ada rotasi terjadwal.
