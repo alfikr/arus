@@ -165,7 +165,7 @@ Signal ber-`value_kind: category` menyatakan **kelas** record, mis. kategori mer
 - isinya satu query Flink SQL atas port input-nya; schema output diturunkan dari query dan diperiksa seperti port lain;
 - node `sql` tanpa state (filter, proyeksi) tidak punya batasan tambahan;
 - node `sql` dengan state (join, agregasi, `OVER`) memakai UID yang dibuat planner Flink, bukan dari `node_id`. Mengubah query-nya bisa membuat state node itu hilang saat restore. *Compiled plan* di-pin per versi pipeline, dan editor WAJIB memperingatkan saat query node stateful berubah;
-- field terlindungi (§5.10) masuk sebagai ciphertext bertipe `BYTES`, dan compiler menolak query yang memakainya selain diteruskan (dan cek kesamaan untuk mode `deterministic`).
+- field terlindungi (§5.10) masuk sebagai ciphertext bertipe `BYTES`, dan compiler menolak query yang memakainya selain diteruskan (dan cek kesamaan untuk mode `deterministic` dan `token`).
 
 **Ekspresi.** Semua ekspresi di pipeline (`map`, `filter`, `validate`, `derive` di §5.10) memakai **subset ekspresi SQL**, sintaks yang sama dengan node `sql`, sehingga pemakai cukup belajar satu bahasa. Ekspresi dievaluasi di dalam operator Arus, bukan oleh planner Flink, sehingga bisa dipakai juga di operator source dan sink. Subsetnya:
 - hanya fungsi deterministik; tidak boleh ada waktu sistem (`CURRENT_TIMESTAMP`, `NOW()`), angka acak, subquery, atau akses ke luar record;
@@ -487,6 +487,7 @@ source:
     fields:                               # tambahan atas tanda dari katalog schema sumber
       card_number: { mode: randomized }    # bawaan
       nik:         { mode: deterministic }
+      phone:       { mode: token }         # tidak pernah didekripsi
       password:    { mode: drop }
     derive:                                # dihitung dari plaintext sebelum enkripsi
       card_bin: "substr(card_number, 0, 6)"
@@ -499,11 +500,14 @@ sink:
 
 | Mode | Isi field setelah source | Boleh dipakai untuk |
 |---|---|---|
-| `randomized` (bawaan) | AEAD (mis. AES-GCM): nilai sama menghasilkan ciphertext berbeda | diteruskan, cek null |
-| `deterministic` | token deterministik (mis. AES-SIV atau HMAC): nilai sama menghasilkan token sama | seperti `randomized`, ditambah cek kesamaan, `subject_key`, key `context_dispatch`, dedup, join |
+| `randomized` (bawaan) | AEAD bernonce 192 bit (XChaCha20-Poly1305 atau XAES-256-GCM): nilai sama menghasilkan ciphertext berbeda | diteruskan, cek null, `decrypt` di sink |
+| `deterministic` | AES-SIV: nilai sama menghasilkan ciphertext sama, dan bisa didekripsi | seperti `randomized`, ditambah cek kesamaan, `subject_key`, key `context_dispatch`, dedup, join |
+| `token` | HMAC-SHA256: nilai sama menghasilkan token sama, ukuran tetap 37 B, **tidak bisa didekripsi** | seperti `deterministic`, kecuali `decrypt`; sink selalu menerima token |
 | `drop` | field dibuang | tidak ada; field tidak pernah masuk pipeline |
 
-`deterministic` membocorkan kesamaan nilai (dua record dengan NIK sama terlihat sama). Karena itu mode ini harus dipilih eksplisit per field.
+`deterministic` dan `token` membocorkan kesamaan nilai (dua record dengan NIK sama terlihat sama). Karena itu keduanya harus dipilih eksplisit per field. Pilih `token` bila field cukup dicocokkan dan tidak perlu dibaca kembali di sink mana pun.
+
+AES-GCM dengan nonce acak 96 bit tidak dipakai untuk `randomized`: batasnya ±2³² enkripsi per kunci (NIST SP 800-38D), yang tercapai dalam hitungan jam pada throughput tinggi, sementara rotasi berdasarkan jumlah pemakaian butuh hitungan bersama antar-subtask. Nonce 192 bit praktis tanpa batas per kunci.
 
 **Di mana enkripsi terjadi.** Runtime Arus membungkus output plugin source dan melindungi field di **operator yang sama**, sebelum record diserialisasi. Dengan begitu plaintext tidak pernah menyeberang jaringan antar-operator dan tidak pernah masuk state atau checkpoint.
 - Kode plugin source sendiri tetap melihat plaintext. Itu tidak bisa dihindari, dan karena itu hanya admin yang boleh memasang plugin (§5.7).
@@ -511,13 +515,13 @@ sink:
 
 **Siapa yang menandai.** Field sensitif ditandai di **katalog schema per sumber** (tabel atau topik) yang dikelola control plane, bukan per pipeline. Dengan begitu tidak ada pipeline baru yang lupa menandainya.
 - Setiap pipeline yang membaca sumber itu mewarisi tanda dan modenya.
-- `protect.fields` di pipeline hanya boleh **menambah** field atau **memperketat** mode (`deterministic` → `randomized` → `drop`). Menghapus tanda atau melonggarkan mode di pipeline ditolak compiler.
+- `protect.fields` di pipeline hanya boleh **menambah** field atau **memperketat** mode (`deterministic` → `token`, `deterministic` → `randomized`, mode apa pun → `drop`). Menghapus tanda atau melonggarkan mode di pipeline ditolak compiler.
 - Mengubah tanda di katalog membutuhkan peran khusus (§12) dan diaudit, seperti `decrypt`.
 - Kolom baru yang muncul dari perubahan schema sumber dan belum ditinjau di katalog ditandai `unreviewed`. Editor memperingatkan sampai kolom itu ditinjau.
 
 **Pemeriksaan compiler.** Compiler WAJIB menolak setiap pemakaian field terlindungi selain yang diizinkan modenya, antara lain:
 - sebagai fitur di `feature_mapping` node `onnx_infer`, dan sebagai input model pemilih context (§5.9);
-- di ekspresi `map`/`filter`, kecuali cek null dan, untuk `deterministic`, cek kesamaan;
+- di ekspresi `map`/`filter`, kecuali cek null dan, untuk `deterministic` dan `token`, cek kesamaan;
 - di evidence, provenance `features`, dan explanation (§8);
 - di sink `dataset` dan `signal_store`, kecuali sebagai ciphertext. Sink yang tidak menyebut field itu di `decrypt` menerima ciphertext apa adanya.
 
@@ -530,11 +534,21 @@ sink:
 - Hanya sink yang menyebut field di `decrypt` yang mendekripsi, dan dekripsi terjadi di operator sink, tepat sebelum ditulis.
 - Menambah atau mengubah `decrypt` membutuhkan peran khusus (§12) dan diaudit.
 - Sink `dataset` dan `signal_store` TIDAK BOLEH memakai `decrypt`.
+- Field `token` di `decrypt` ditolak compiler.
 
 **Kunci.**
 - Kunci diambil dari secret store lewat referensi, per source.
-- Setiap ciphertext membawa `key_id`, sehingga rotasi kunci tidak merusak data lama, termasuk data di state dan checkpoint.
-- Kunci `deterministic` dipisah dari kunci `randomized`.
+- Setiap ciphertext membawa `key_id`, sehingga rotasi kunci tidak merusak data lama, termasuk data di state dan checkpoint. Format keyset Tink memenuhinya dengan prefiks 5 byte di setiap ciphertext.
+- Kunci `deterministic`, `randomized`, dan `token` dipisah satu sama lain.
+- Nama field menjadi *associated data* enkripsi, sehingga ciphertext yang dipindah ke field lain gagal didekripsi.
+- **Rotasi kunci `deterministic` mengubah token.** Nilai yang sama menghasilkan token lain setelah rotasi. Akibatnya keyed state per subject terbelah, dan dedup serta join antara data lama dan baru gagal. Data lama tetap bisa didekripsi, tetapi kesamaannya hilang. Hal yang sama berlaku untuk kunci `token`.
+- Karena itu kunci `deterministic` dan `token` **berumur panjang dan tidak dirotasi terjadwal**. Rotasinya hanya lewat versi pipeline baru yang di-deploy lewat savepoint (§13), yang menokenisasi ulang state dari savepoint (State Processor API) sebelum job baru berjalan. Sink yang menyimpan token lama harus dimigrasi di luar Arus, atau menerima bahwa data lama dan baru tidak lagi cocok. Rotasi darurat (kunci bocor) memakai jalan yang sama.
+- Kunci `randomized` boleh dirotasi kapan saja: kunci baru menjadi primary, kunci lama tetap di keyset untuk dekripsi.
+
+**Runtime.**
+- Runtime WAJIB memakai DRBG sebagai `SecureRandom` bawaan. Di Linux, bawaan JDK adalah NativePRNG, yang membuat enkripsi `randomized` jauh lebih mahal (±1,6 µs per nonce, dibanding 0,34 µs; spike `field-protect`).
+- `subject_key` dari field `deterministic` dibawa sebagai key biner dengan `equals`/`hashCode` atas isinya. Flink menolak `byte[]` sebagai key, dan Base64 memperbesar state.
+- Biaya terukur di spike, dengan DRBG: ±1,2–1,4 µs per enkripsi `randomized` (nonce 192 bit; ±0,9 µs dekripsi), ±0,5 µs `deterministic` (AES-SIV), ±0,25 µs `token` (HMAC). Ciphertext `randomized` 45 B lebih besar dari plaintext, `deterministic` 21 B. State dan checkpoint ±2,6× lebih besar. Tidak ada plaintext di file checkpoint (0 dari 6000 sampel).
 - Log, metrik, pesan error, dan uji kering editor TIDAK BOLEH memuat plaintext. Pratinjau sampel menampilkan field terlindungi sebagai tersamar.
 
 **Replay dan feedback.** Replay (§10.1) membaca ciphertext dari sumbernya dan tidak mendekripsi. Feedback yang merujuk record memakai `record_id`, bukan nilai field terlindungi.
@@ -1040,4 +1054,8 @@ Amplop event: `id, type, source, time, subject, contract_version, data`.
 15. **Perlindungan field (§5.10):**
     - Teks bebas (deskripsi, keluhan) bisa memuat NIK atau nomor kartu di dalam kalimat. Mengenkripsi seluruh field membuat model teks (mis. Laya) tidak bisa membacanya. Perlukah redaksi pola atau detektor PII di source, dan bagaimana menangani redaksi yang terlewat?
     - ~~Siapa yang menandai field sensitif?~~ Diputuskan (§5.10): katalog schema per sumber. Pipeline hanya boleh menambah atau memperketat.
+    - ~~**Algoritma `randomized`.**~~ Diputuskan (§5.10): AEAD bernonce 192 bit (XChaCha20-Poly1305 atau XAES-256-GCM). AES-GCM bernonce 96 bit ditolak karena batas ±2³² enkripsi per kunci tercapai dalam ±6 jam pada 100 ribu record/dtk dengan 2 field.
+    - ~~**Rotasi kunci `deterministic`.**~~ Diputuskan (§5.10): kunci berumur panjang, dirotasi hanya lewat versi pipeline baru dengan state ditokenisasi ulang. Tidak ada rotasi terjadwal.
+    - ~~**HMAC.**~~ Diputuskan (§5.10): `deterministic` hanya AES-SIV. HMAC menjadi mode terpisah `token` untuk field yang tidak boleh didekripsi di mana pun.
+    - Rotasi `deterministic`/`token` lewat State Processor API: belum diuji, termasuk lamanya untuk state besar.
 16. ~~**Error runtime di ekspresi (§5.2):**~~ Diputuskan: hasil NULL dan signal `INVALID`, job tidak gagal. Ini pengecualian resmi dari kesetaraan dengan node `sql`. Pertanyaan awalnya: pembagian dengan nol, cast string yang tidak valid, overflow di luar DECIMAL. Pilihannya: record diteruskan dengan signal `INVALID` dan hasil NULL, dikirim ke side output, atau job gagal seperti Flink SQL. Bila berbeda dari Flink SQL, janji kesetaraan dengan node `sql` perlu pengecualian yang tertulis.
