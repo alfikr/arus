@@ -22,8 +22,8 @@ import java.util.Map;
  *     nik: deterministic
  *     password: drop
  *     complaint: { mode: redact, patterns: [nik, card, email, phone] }
- *   derive:
- *     card_bin: "left(card_number, 6)"
+ *   derive:                                  # expressions over plaintext (dev.arus.runtime.expr)
+ *     card_bin: "SUBSTRING(card_number FROM 1 FOR 6)"
  * </pre>
  */
 public final class ProtectPlan implements Serializable {
@@ -98,17 +98,15 @@ public final class ProtectPlan implements Serializable {
                 Rule r = rule(path + ".fields." + k, v, p);
                 if (r != null) pipeline.put(k, r);
             });
-        Map<String, Derivation> derive = new LinkedHashMap<>();
+        Map<String, String> derive = new LinkedHashMap<>();
         Object d = block.get("derive");
         if (d != null && !(d instanceof Map<?, ?>)) p.add(Problem.error(path + ".derive", "must be a map"));
         else if (d != null)
             ((Map<String, Object>) d).forEach((k, v) -> {
-                try {
-                    derive.put(k, Derivation.parse(k, String.valueOf(v)));
-                } catch (IllegalArgumentException e) {
-                    p.add(Problem.error(path + ".derive." + k, e.getMessage()));
-                }
+                if (v instanceof String sql && !sql.isBlank()) derive.put(k, sql);
+                else p.add(Problem.error(path + ".derive." + k, "must be an expression (text)"));
             });
+        Map<String, String> deriveMiss = new LinkedHashMap<>();   // name → why no table could take it
 
         // pipeline marks must name a column of some table
         for (String k : pipeline.keySet())
@@ -170,17 +168,36 @@ public final class ProtectPlan implements Serializable {
                             new Protection(m, f.type())));
                 }
             }
-            for (Derivation dv : derive.values()) {
-                int i = t.indexOf(dv.source());
-                if (i < 0) continue;
-                String at = path + ".derive." + dv.name();
+            // derive reads the plaintext row, with the marks this plan gives it
+            List<Schema.Field> marked = new ArrayList<>();
+            for (int i = 0; i < t.fields().size(); i++) {
+                Schema.Field f = t.fields().get(i);
+                int o = names.indexOf(f.name());
+                Protection.Mode m = o >= 0 ? modes.get(o) : null;
+                boolean dropped = o < 0;
+                marked.add(m != null || dropped
+                        ? new Schema.Field(f.name(), f.type(), f.nullable(), new Protection(m == null ? Protection.Mode.RANDOMIZED : m, f.type()))
+                        : f);
+            }
+            for (var e : derive.entrySet()) {
+                String at = path + ".derive." + e.getKey();
+                Derivation dv;
+                try {
+                    dv = Derivation.compile(e.getKey(), e.getValue(), marked);
+                } catch (dev.arus.runtime.expr.Expr.CompileError x) {
+                    if (x.getMessage().startsWith("unknown field")) {   // not a field of this table: derive does not apply here
+                        if (!deriveMiss.containsKey(e.getKey())) deriveMiss.put(e.getKey(), x.getMessage());
+                        continue;
+                    }
+                    p.add(Problem.error(at, x.getMessage()));
+                    continue;
+                }
+                deriveMiss.put(e.getKey(), null);
                 if (t.indexOf(dv.name()) >= 0)
                     p.add(Problem.error(at, "table " + t.name() + " already has a column " + dv.name()));
-                LogicalType st = t.fields().get(i).type();
-                if (st.kind() != LogicalType.Kind.STRING)
-                    p.add(Problem.error(at, dv.source() + " is " + st + "; derive works on text"));
-                names.add(dv.name()); ops.add(DERIVE); src.add(i); modes.add(null); plain.add(null); ders.add(dv); pats.add(null);
-                fieldsOut.add(new Schema.Field(dv.name(), LogicalType.of(LogicalType.Kind.STRING), true));
+                names.add(dv.name()); ops.add(DERIVE); src.add(-1); modes.add(null); plain.add(null); ders.add(dv); pats.add(null);
+                fieldsOut.add(new Schema.Field(dv.name(), dv.compiled().type, true));
+                anyProtection = true;
             }
             Schema.Table ot = new Schema.Table(t.name(), fieldsOut, t.primaryKey().stream()
                     .filter(k -> fieldsOut.stream().anyMatch(f -> f.name().equals(k))).toList());
@@ -200,9 +217,9 @@ public final class ProtectPlan implements Serializable {
                     t.fields().stream().map(Schema.Field::type).toArray(LogicalType[]::new)));
         }
         if (hashNeedsKey(plans)) needsKey = true;
-        for (String k : derive.keySet())
-            if (source.tables().stream().noneMatch(t -> t.indexOf(derive.get(k).source()) >= 0))
-                p.add(Problem.error(path + ".derive." + k, "no table of the source has column " + derive.get(k).source()));
+        deriveMiss.forEach((k, why) -> {
+            if (why != null) p.add(Problem.error(path + ".derive." + k, why + " (no table of the source has every field it reads)"));
+        });
 
         Object key = block.get("key");
         if (needsKey && key == null)
@@ -305,8 +322,12 @@ public final class ProtectPlan implements Serializable {
     /**
      * The sink's view of its input for {@code decrypt: [fields]}: those fields get their plain type back and lose the
      * mark; the returned decryptor turns wire records into that view. Refuses unprotected fields and tokens.
+     *
+     * @param input the sink's input: the output of this plan after the transform nodes (which keep protected fields
+     *              under their own name, so the column name still is the associated data)
      */
-    public DecryptView decryptView(String path, List<String> fields) {
+    public DecryptView decryptView(String path, Schema input, List<String> fields) {
+        Schema output = input;
         List<Problem> p = new ArrayList<>();
         Map<String, int[]> idx = new LinkedHashMap<>();
         List<Schema.Table> view = new ArrayList<>();

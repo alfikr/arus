@@ -503,7 +503,7 @@ source:
       password:    { mode: drop }
       complaint:   { mode: redact, patterns: [nik, card, email, phone] }   # teks bebas
     derive:                                # dihitung dari plaintext sebelum enkripsi
-      card_bin: "substr(card_number, 0, 6)"
+      card_bin: "SUBSTRING(card_number FROM 1 FOR 6)"
 sink:
   type: jdbc
   decrypt: [card_number, nik]              # eksplisit per sink

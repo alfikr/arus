@@ -2,6 +2,7 @@ package dev.arus.testkit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -234,7 +235,7 @@ class ReplicationE2ETest {
                   password: drop
                   complaint: redact
                 derive:
-                  card_bin: "left(card, 6)"
+                  card_bin: "SUBSTRING(card FROM 1 FOR 6)"
             """;
 
     static Path protectedPipeline(String name, String slot, String sinkExtra) throws Exception {
@@ -435,6 +436,126 @@ class ReplicationE2ETest {
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ transform nodes (M1.3)
+
+    static final int PAYMENTS = 3_000;
+
+    static Path transformPipeline(String name, String slot, String nodes) throws IOException {
+        String yaml = """
+                pipeline: %s@1
+                runtime: { parallelism: 2, checkpoint_interval: 2s }
+                source:
+                  id: source
+                  type: cdc
+                  connector: arus.cdc-postgres@0.1.0
+                  hostname: 127.0.0.1
+                  port: 55510
+                  database: shop
+                  username: arus
+                  password: ${env:E2E_DB_PASSWORD}
+                  tables: [public.payments]
+                  operations: [snapshot, insert, update, delete]
+                  snapshot: { mode: initial }
+                  slot: { name: %s }
+                nodes:
+                %s
+                sink:
+                  id: sink
+                  type: jdbc
+                  connector: arus.jdbc@0.1.0
+                  url: %s
+                  username: arus
+                  password: ${env:E2E_DB_PASSWORD}
+                  table_mapping: { public.payments: public.payments_out }
+                """.formatted(name, slot, nodes.stripTrailing(), PG + "replica");
+        Path f = work.resolve(name + ".yaml");
+        Files.writeString(f, yaml);
+        return f;
+    }
+
+    static final String NODES = """
+              - id: not-void
+                type: filter
+                where: "status <> 'void'"
+              - id: shape
+                type: map
+                set: { customer: "UPPER(customer)", unit: "amount / qty" }
+                drop: [qty]
+              - id: fit
+                type: schema_cast
+                casts: { amount: "DECIMAL(12, 1)" }
+            """;
+
+    /** What the target must hold, computed by PostgreSQL from the source: the nodes' meaning, written in SQL. */
+    static final String EXPECTED_PAYMENTS = "SELECT id, upper(customer), round(amount, 1)::text, status, "
+            + "CASE WHEN qty = 0 THEN NULL ELSE round(amount / qty, 13)::text END FROM public.payments "
+            + "WHERE status <> 'void' ORDER BY id";
+    static final String TARGET_PAYMENTS = "SELECT id, customer, amount::text, status, unit::text FROM public.payments_out ORDER BY id";
+
+    @Test
+    void transformsOnTheWay() throws Exception {
+        try (Connection c = pg("shop"); Statement st = c.createStatement()) {
+            st.execute("CREATE TABLE public.payments (id bigint PRIMARY KEY, customer text NOT NULL, amount numeric(12,2) NOT NULL, "
+                    + "qty int NOT NULL, status text NOT NULL)");
+            st.execute("INSERT INTO payments SELECT g, 'cust-' || (g % 97), (g * 137 % 1000000) / 100.0, 1 + g % 5, "
+                    + "CASE WHEN g % 10 = 0 THEN 'void' ELSE 'ok' END FROM generate_series(1, " + PAYMENTS + ") g");
+        }
+        try (Connection c = pg("replica"); Statement st = c.createStatement()) {
+            // amount numeric(12,1) needs the schema_cast; unit is DECIMAL(23, 13) as Flink derives amount / qty
+            st.execute("CREATE TABLE public.payments_out (id bigint PRIMARY KEY, customer text NOT NULL, amount numeric(12,1), "
+                    + "status text NOT NULL, unit numeric(23,13))");
+        }
+        // refused before any job: the key cannot be dropped; without the cast the target is lossy
+        Path bad = transformPipeline("transform-bad", "arus_e2e_tbad", NODES.replace("drop: [qty]", "drop: [qty, id]"));
+        Path badLog = work.resolve("transform-bad.log");
+        assertEquals(1, arus(badLog, "validate", bad.toString()).waitFor(), Files.readString(badLog));
+        assertTrue(Files.readString(badLog).contains("id is part of the primary key"), Files.readString(badLog));
+        Path noCast = transformPipeline("transform-nocast", "arus_e2e_tnc", NODES.substring(0, NODES.indexOf("  - id: fit")));
+        Path ncLog = work.resolve("transform-nocast.log");
+        assertEquals(1, arus(ncLog, "validate", noCast.toString()).waitFor(), Files.readString(ncLog));
+        assertTrue(Files.readString(ncLog).contains("does not fit numeric"), Files.readString(ncLog));
+
+        Path f = transformPipeline("transform", "arus_e2e_transform", NODES);
+        Path log = work.resolve("transform.log");
+        assertEquals(0, arus(log, "validate", f.toString()).waitFor(), Files.readString(log));
+        Process a = arus(log, "run", f.toString(), "--checkpoints", work.resolve("chk-transform").toString());
+        try {
+            long expected = PAYMENTS - PAYMENTS / 10;
+            waitFor(() -> count(pg("replica"), "public.payments_out") == expected, Duration.ofSeconds(120),
+                    "snapshot through the nodes", log);
+            try (Connection c = pg("shop"); Statement st = c.createStatement()) {
+                st.execute("UPDATE payments SET status = 'void' WHERE id BETWEEN 1 AND 50");        // leave: DELETE in target
+                st.execute("UPDATE payments SET status = 'ok', amount = amount + 0.05 WHERE id IN (10, 20, 30)"); // enter
+                st.execute("UPDATE payments SET qty = 0 WHERE id = 101");                          // division by zero → NULL
+                st.execute("UPDATE payments SET amount = 0.04 WHERE id = 102");                     // rounds to 0.0
+                st.execute("DELETE FROM payments WHERE id IN (103, 110)");                          // 110 was void: absent
+                st.execute("INSERT INTO payments VALUES (5001, 'new', 12.35, 2, 'ok'), (5002, 'new', 1.00, 1, 'void')");
+            }
+            waitFor(() -> transformDiff().isEmpty(), Duration.ofSeconds(120), "transformed target equal to the source", log);
+        } finally {
+            a.destroy();
+            a.waitFor(30, TimeUnit.SECONDS);
+        }
+        assertEquals(List.of(), transformDiff());
+        try (Connection c = pg("replica"); Statement st = c.createStatement();
+             ResultSet rs = st.executeQuery("SELECT amount::text, unit::text, customer FROM payments_out WHERE id IN (101, 5001) ORDER BY id")) {
+            rs.next();
+            assertNull(rs.getString(2), "qty 0: the expression error gives NULL");
+            rs.next();
+            assertEquals("12.4", rs.getString(1), "HALF_UP to DECIMAL(12, 1)");
+            assertEquals("6.1750000000000", rs.getString(2));
+            assertEquals("NEW", rs.getString(3));
+        }
+        System.out.printf("transformed: %d of %d source rows in the target%n", count(pg("replica"), "public.payments_out"),
+                count(pg("shop"), "public.payments"));
+    }
+
+    static List<String> transformDiff() throws SQLException {
+        try (Connection src = pg("shop"); Connection dst = pg("replica")) {
+            return compare("payments", rows(src, EXPECTED_PAYMENTS), rows(dst, TARGET_PAYMENTS));
         }
     }
 

@@ -122,15 +122,48 @@ class ProtectTest {
 
     @Test
     void derivationOpensOnlyPart() {
-        assertEquals("411111", Derivation.parse("bin", "left(card, 6)").apply("4111111111111111"));
-        assertEquals("1111", Derivation.parse("last4", "right(card, 4)").apply("4111111111111111"));
-        assertEquals("111111", Derivation.parse("mid", "substr(card, 2, 6)").apply("4111111111111111"));
-        assertEquals("contoh.co.id", Derivation.parse("dom", "email_domain(email)").apply("Budi@Contoh.co.id"));
-        Derivation left6 = Derivation.parse("bin", "left(card, 6)");
-        assertNull(left6.apply("12345"), "a short value would be returned whole");
-        assertTrue(left6.wouldOpenWhole("12345"));
-        assertThrows(IllegalArgumentException.class, () -> Derivation.parse("x", "upper(card)"));
-        assertThrows(IllegalArgumentException.class, () -> Derivation.parse("x", "left(card)"));
+        Map<String, Object> derive = new java.util.LinkedHashMap<>();
+        derive.put("card_bin", "SUBSTRING(card FROM 1 FOR 6)");
+        derive.put("dom", "LOWER(SUBSTRING(email FROM POSITION('@' IN email) + 1))");
+        derive.put("nik_len", "CHAR_LENGTH(nik)");
+        derive.put("pw_set", "password IS NOT NULL");
+        ProtectPlan.Result r = ProtectPlan.plan("p", SRC, Map.of(), protect(Map.of("nik", "deterministic", "card", "randomized",
+                "email", "randomized", "password", "drop"), derive));
+        assertEquals(List.of(), r.problems());
+        Schema.Table out = r.plan().outputSchema().table("public.customers");
+        assertEquals(LogicalType.of(Kind.INT), out.field("nik_len").type(), "the type comes from the expression");
+        assertEquals(LogicalType.of(Kind.BOOLEAN), out.field("pw_set").type());
+        assertNull(out.field("password"), "dropped, yet derive may still read it");
+        ProtectPlan.TablePlan t = r.plan().tables.get("public.customers");
+        Object[] row = {1L, "3201010101010001", "4111111111111111", "Budi@Contoh.co.id", "s3cret", null, null};
+        assertEquals("411111", derive(t, "card_bin", row));
+        assertEquals("contoh.co.id", derive(t, "dom", row));
+        assertEquals(16, derive(t, "nik_len", row));
+        assertEquals(true, derive(t, "pw_set", row));
+        row[2] = "123456";
+        assertNull(derive(t, "card_bin", row), "a short value would be returned whole: withheld");
+        row[3] = "no-at-sign";
+        assertNull(derive(t, "dom", row), "without @ the result is the whole value: withheld");
+
+        for (String bad : List.of("card", "UPPER(card)", "CAST(nik AS VARCHAR(40))", "password"))
+            assertTrue(errors(ProtectPlan.plan("p", SRC, Map.of(), protect(Map.of("card", "randomized", "nik", "token",
+                    "password", "drop"), Map.of("x", bad)))).get(0).contains("whole protected field"), bad);
+        assertTrue(errors(ProtectPlan.plan("p", SRC, Map.of(), protect(Map.of("card", "randomized"), Map.of("x", "LEFT(card, 6)"))))
+                .get(0).length() > 0, "outside the subset");
+        assertTrue(errors(ProtectPlan.plan("p", SRC, Map.of(), protect(Map.of("card", "randomized"), Map.of("x", "SUBSTRING(nope FROM 1)"))))
+                .get(0).contains("no table of the source has every field"));
+    }
+
+    static Object derive(ProtectPlan.TablePlan t, String name, Object[] row) {
+        int i = java.util.Arrays.asList(t.names()).indexOf(name);
+        Derivation d = t.derivations()[i];
+        Object res;
+        try {
+            res = d.compiled().evaluator().eval(row);
+        } catch (dev.arus.runtime.expr.Expr.EvalError e) {
+            res = null;
+        }
+        return d.apply(res, row);
     }
 
     static Map<String, Object> protect(Object fields, Object derive) {
@@ -145,7 +178,7 @@ class ProtectTest {
     void planBuildsTheProtectedSchema() {
         ProtectPlan.Result r = ProtectPlan.plan("source.protect", SRC, Map.of(), protect(Map.of(
                 "nik", "deterministic", "card", Map.of("mode", "randomized"), "password", "drop",
-                "complaint", Map.of("mode", "redact", "patterns", List.of("nik", "card"))), Map.of("card_bin", "left(card, 6)")));
+                "complaint", Map.of("mode", "redact", "patterns", List.of("nik", "card"))), Map.of("card_bin", "SUBSTRING(card FROM 1 FOR 6)")));
         assertEquals(List.of(), r.problems());
         Schema.Table c = r.plan().outputSchema().table("public.customers");
         assertEquals(List.of("id", "nik", "card", "email", "complaint", "balance", "card_bin"),
@@ -208,11 +241,11 @@ class ProtectTest {
     void decryptViewAndDecryptor() throws Exception {
         ProtectPlan plan = ProtectPlan.plan("p", SRC, Map.of(), protect(Map.of("nik", "token", "card", "randomized",
                 "email", "deterministic"), null)).plan();
-        ProtectPlan.DecryptView bad = plan.decryptView("sink", List.of("nik", "id", "missing"));
+        ProtectPlan.DecryptView bad = plan.decryptView("sink", plan.outputSchema(), List.of("nik", "id", "missing"));
         assertEquals(4, bad.problems().size(), bad.problems().toString());   // nik is a token in both tables
         assertTrue(bad.problems().toString().contains("token") && bad.problems().toString().contains("not protected"));
 
-        ProtectPlan.DecryptView v = plan.decryptView("sink", List.of("card", "public.customers.email"));
+        ProtectPlan.DecryptView v = plan.decryptView("sink", plan.outputSchema(), List.of("card", "public.customers.email"));
         assertEquals(List.of(), v.problems());
         Schema.Table vt = v.schema().table("public.customers");
         assertEquals(TEXT, vt.field("card").type());
@@ -228,7 +261,7 @@ class ProtectTest {
         Files.writeString(keyFile, keyJson);
         ProtectPlan withFileKey = ProtectPlan.plan("p", SRC, Map.of(), Map.of("key", "${file:" + keyFile + "}",
                 "fields", Map.of("nik", "token", "card", "randomized", "email", "deterministic"))).plan();
-        ArusRecord out = withFileKey.decryptView("sink", List.of("card", "email")).decryptor()
+        ArusRecord out = withFileKey.decryptView("sink", withFileKey.outputSchema(), List.of("card", "email")).decryptor()
                 .decrypt(new ArusRecord("public.customers", ArusRecord.Op.CREATE, row, null, "public.customers:7",
                         ArusRecord.NO_TIME, null, ArusRecord.NO_TIME, false));
         assertEquals("4111111111111111", out.value(w.indexOf("card")));

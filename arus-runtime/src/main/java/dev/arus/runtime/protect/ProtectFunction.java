@@ -1,5 +1,6 @@
 package dev.arus.runtime.protect;
 
+import dev.arus.runtime.expr.Expr;
 import dev.arus.spi.ArusRecord;
 import dev.arus.spi.LogicalType;
 import dev.arus.spi.Secrets;
@@ -31,6 +32,9 @@ public final class ProtectFunction extends RichMapFunction<ArusRecord, ArusRecor
     private transient Map<String, Redactor[]> redactors;
     private transient Map<String, Counter[][]> redactCounters;
     private transient Map<String, Counter[]> deriveWithheld;
+    private transient Map<String, Expr.Evaluator[]> derivers;
+    private transient Map<String, Counter> deriveErrors;
+    private transient MetricGroup metrics;
 
     public ProtectFunction(ProtectPlan plan) { this.plan = plan; }
 
@@ -47,10 +51,14 @@ public final class ProtectFunction extends RichMapFunction<ArusRecord, ArusRecor
         redactors = new HashMap<>();
         redactCounters = new HashMap<>();
         deriveWithheld = new HashMap<>();
+        derivers = new HashMap<>();
+        deriveErrors = new HashMap<>();
+        metrics = g;
         for (ProtectPlan.TablePlan t : plan.tables.values()) {
             Redactor[] rs = new Redactor[t.names().length];
             Counter[][] rc = new Counter[t.names().length][];
             Counter[] dc = new Counter[t.names().length];
+            Expr.Evaluator[] ev = new Expr.Evaluator[t.names().length];
             for (int i = 0; i < rs.length; i++) {
                 if (t.ops()[i] == ProtectPlan.REDACT) {
                     rs[i] = new Redactor(t.patterns()[i]);
@@ -60,11 +68,13 @@ public final class ProtectFunction extends RichMapFunction<ArusRecord, ArusRecor
                         rc[i][k] = g.addGroup("field", t.names()[i]).addGroup("pattern", ps.get(k)).counter("redact_matches_total");
                 } else if (t.ops()[i] == ProtectPlan.DERIVE) {
                     dc[i] = g.addGroup("field", t.names()[i]).counter("derive_withheld_total");
+                    ev[i] = t.derivations()[i].compiled().evaluator();
                 }
             }
             redactors.put(t.name(), rs);
             redactCounters.put(t.name(), rc);
             deriveWithheld.put(t.name(), dc);
+            derivers.put(t.name(), ev);
         }
     }
 
@@ -91,7 +101,7 @@ public final class ProtectFunction extends RichMapFunction<ArusRecord, ArusRecor
     private Object[] row(ProtectPlan.TablePlan t, Object[] in, boolean count) {
         Object[] out = new Object[t.names().length];
         for (int i = 0; i < out.length; i++) {
-            Object v = in[t.source()[i]];
+            Object v = t.source()[i] < 0 ? null : in[t.source()[i]];
             out[i] = switch (t.ops()[i]) {
                 case ProtectPlan.COPY -> v;
                 case ProtectPlan.ENCRYPT -> crypto.protect(t.modes()[i], t.names()[i], t.plainTypes()[i], v);
@@ -105,9 +115,17 @@ public final class ProtectFunction extends RichMapFunction<ArusRecord, ArusRecor
                 }
                 default -> {
                     Derivation d = t.derivations()[i];
-                    String s = (String) v;
-                    if (count && d.wouldOpenWhole(s)) deriveWithheld.get(t.name())[i].inc();
-                    yield d.apply(s);
+                    Object res;
+                    try {
+                        res = derivers.get(t.name())[i].eval(in);
+                    } catch (Expr.EvalError e) {
+                        String field = t.names()[i];
+                        if (count) deriveErrors.computeIfAbsent(field + "/" + e.kind, k -> metrics
+                                .addGroup("field", field).addGroup("error", e.kind).counter("expression_errors_total")).inc();
+                        res = null;
+                    }
+                    if (count && d.opensWhole(res, in)) deriveWithheld.get(t.name())[i].inc();
+                    yield d.apply(res, in);
                 }
             };
         }

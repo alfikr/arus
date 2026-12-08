@@ -33,7 +33,7 @@ Butir terakhir, **restore dengan parallelism berubah** dan **sink yang aman dipu
 |---|---|---|
 | **M1.1 kerangka** | Modul Maven; `arus-spi` (plugin, descriptor, capability, schema logis, `ArusRecord` dengan serializer per schema); compiler pipeline replikasi (source → partisi per `upsert_key` → sink, UID dari `node_id`, pemeriksaan capability dan schema); plugin `cdc-postgres` (FLIP-27 di atas Flink CDC) dan `jdbc` (Sink V2, upsert idempoten, Postgres dan MySQL); CLI `validate` dan `run` lokal; uji end-to-end: snapshot, insert/update/delete, kill -9 lalu restore, restore dengan parallelism berubah | selesai |
 | **M1.2 perlindungan field** | Perlindungan field (§5.10) di pembungkus source dan sink; `derive`; mode `redact` | selesai |
-| M1.3 | Node `map`/`filter` dengan evaluator ekspresi dari spike sql-expr; `schema_cast` | |
+| **M1.3 ekspresi dan transform** | Evaluator ekspresi (Calcite → bytecode, subset SQL setara Flink SQL); node `filter`, `map`, `schema_cast`; pemeriksaan field terlindungi di ekspresi; `derive` memakai evaluator | selesai |
 | M1.4 | `schema_change` (`fail`/`evolve`/`ignore`), `on_delete`, metrik replikasi, `probe`, monitor slot | |
 | M1.5 | Test kit sebagai alat untuk plugin pihak ketiga (cek shading, uji kesesuaian), CLI `deploy` ke cluster Flink | |
 
@@ -91,10 +91,66 @@ Keputusan dan temuan:
 Batas yang disengaja sampai milestone berikutnya:
 
 - **Katalog schema** dibaca dari file (`--catalog`) sampai control plane memilikinya di M4. Penanda kolom `unreviewed` juga menunggu M4.
-- **`derive`** baru menerima `substr`, `left`, `right`, dan `email_domain`. Bentuk lain menunggu evaluator ekspresi di M1.3. Hasil yang sama dengan nilai utuh dijadikan null dan dihitung di `derive_withheld_total`.
-- **Pemeriksaan compiler atas pemakaian field terlindungi** di `map`/`filter`, `onnx_infer`, evidence, dan sink `dataset`/`signal_store` datang bersama node-node itu (M1.3, M2).
+- ~~`derive` terbatas pada `substr`, `left`, `right`, `email_domain`~~: sejak M1.3 `derive` memakai evaluator ekspresi.
+- **Pemeriksaan compiler atas pemakaian field terlindungi** di `onnx_infer`, evidence, dan sink `dataset`/`signal_store` datang bersama node-node itu (M2). Untuk `map`/`filter` sudah ada sejak M1.3.
 - **Password source CDC masih ada di job graph.** Builder Flink CDC meminta nilainya saat job dibuat. Perlu pembungkus konfigurasi atau perubahan di Flink CDC.
 - **Rotasi kunci `deterministic`/`token`** lewat State Processor API masih terbuka (D.15).
+
+### M1.3: hasil dan temuan
+
+**Evaluator ekspresi** ada di `arus-runtime` (`dev.arus.runtime.expr`). Ekspresi di-parse dan divalidasi Calcite, lalu dikompilasi ke bytecode (Janino) sekali per subtask. Subsetnya ditentukan lewat allow-list:
+
+- logika, perbandingan, `IS [NOT] NULL`, aritmetika, `CASE`, `COALESCE`, `NULLIF`, `IN`, `BETWEEN`, `LIKE`, `CAST`;
+- fungsi teks (`||`, `UPPER`, `LOWER`, `CHAR_LENGTH`, `SUBSTRING`, `TRIM`, `POSITION`, `REPLACE`);
+- fungsi angka (`ABS`, `MOD`, `ROUND`, `FLOOR`, `CEIL`) dan `EXTRACT`.
+
+Yang ditolak saat kompilasi: fungsi waktu atau sesi (`CURRENT_TIMESTAMP`), fungsi tidak deterministik (`RAND`), subquery, `OVER`, field yang tidak dikenal atau berkualifikasi, cast implisit (`amount + status`), dan filter yang bukan BOOLEAN. Zona waktu sesi selalu UTC.
+
+**Kesetaraan dengan Flink SQL adalah gerbang allow-list.** `FlinkParityTest` menjalankan 72 ekspresi atas 3.000 baris acak (dengan seed) di evaluator dan di Flink SQL 1.20, lalu membandingkan nilai dan tipe hasilnya. Hasilnya: 0 selisih. Untuk sampai ke sana, Calcite perlu dibuat mengikuti Flink di beberapa tempat:
+
+1. **Type system Flink** (`FlinkTypeSystem`). DECIMAL sampai 38 digit, aturan presisi dan skala Flink untuk `+ - * /` dan `MOD`, dan `CASE` atas literal teks yang panjangnya berbeda menghasilkan VARCHAR, bukan CHAR yang diberi spasi. Contoh: Flink memberi `amt * 2` tipe DECIMAL(23, 2), sedangkan Calcite bawaan memberi (19, 2).
+2. **Runtime Flink** (`FlinkSemantics`):
+   - `CAST` ke DECIMAL dari DOUBLE, DECIMAL, bilangan bulat, dan teks dibulatkan HALF_UP dan menjadi NULL bila melebihi presisi. Calcite memotong angka dan tidak memeriksa presisi.
+   - Pembagian DECIMAL memakai 34 digit signifikan. Calcite memakai 16, sehingga 2.832 dari 3.000 baris `amt / 3` berbeda.
+   - `ROUND(DECIMAL, n)` mengubah tipe menjadi DECIMAL(p − s + n + 1, n).
+3. **`STRING` dan `BYTES`** dikenal sebagai nama tipe, seperti di Flink SQL.
+
+**Error saat evaluasi** (pembagian nol, cast tidak valid, overflow) menghasilkan NULL dan dihitung di `expression_errors_total{node_id, error}`. Di filter, error berarti tidak lolos. Pesan error dan metrik tidak memuat nilai. Ekspresi yang bisa error diberi tipe nullable meskipun inputnya NOT NULL.
+
+**Node transform** (spec §5.2) adalah node bawaan tanpa `connector`, dijalankan di parallelism source dengan edge forward (source → protect → node → keyBy → sink), sehingga urutan per baris terjaga. UID-nya adalah `id` node.
+
+- **`filter`** (`where:`) mempertahankan makna change log. READ atau CREATE yang gagal dibuang. UPDATE yang gagal menjadi DELETE untuk key itu, karena baris keluar dari hasil. DELETE diteruskan tanpa evaluasi.
+- **`map`** (`set:`, `drop:`). Kolom yang sudah ada diganti di tempat, sedangkan kolom baru ditambahkan di akhir. Tipe dan nullability diambil dari ekspresi. Kolom PK tidak boleh diganti atau di-drop, karena `record_id` dan key sink bergantung padanya.
+- **`schema_cast`** (`casts: {field: TYPE}`) mengikuti semantik Flink: HALF_UP, dan NULL bila nilai tidak muat. Node ini menjadi jalan resmi ke target yang mengurangi presisi, yang di M1.1 ditolak `validate`.
+- Ketiganya menerima `tables:` untuk membatasi tabel. Tanpa `tables:`, ekspresi yang memakai field yang tidak ada di salah satu tabel ditolak, dengan saran memakai `tables:`.
+
+**Field terlindungi di ekspresi.** Field terlindungi hanya boleh diteruskan apa adanya atau diuji dengan `IS [NOT] NULL`. Field hasil `redact` bebas dipakai. Field terlindungi juga tidak boleh disalin ke nama lain atau di-cast, karena ciphertext-nya terikat ke nama kolom (associated data). Karena itu `decryptView` kini dihitung dari schema sesudah node.
+
+**`derive` memakai evaluator** (`Use.DERIVE`):
+
+- Ekspresi membaca plaintext, termasuk field yang di-drop, dan tipe hasilnya diambil dari ekspresi (mis. `CHAR_LENGTH(nik)` menjadi INT).
+- Compiler menolak ekspresi yang nilainya field terlindungi secara utuh, juga bila hanya dibungkus `CAST`, `TRIM`, `UPPER`, atau `LOWER`.
+- Di task, hasil yang sama dengan nilai utuh field terlindungi yang dibacanya tetap ditahan (`derive_withheld_total`). Contohnya `SUBSTRING(card FROM 1 FOR 6)` atas nilai 6 digit.
+- Bentuk lama (`left(f, n)`, `substr`, `email_domain`) diganti SQL, mis. `SUBSTRING(card FROM 1 FOR 6)` dan `LOWER(SUBSTRING(email FROM POSITION('@' IN email) + 1))`.
+
+**Uji end-to-end** (`transformsOnTheWay`): PostgreSQL → PostgreSQL dengan parallelism 2 melewati `filter` → `map` → `schema_cast` ke target `numeric(12,1)`. Hasilnya dibandingkan dengan isi yang diharapkan, yang dihitung PostgreSQL dari source dengan SQL yang setara. Yang diuji:
+
+- snapshot: baris `void` tidak ikut;
+- update yang membuat baris keluar dari filter (menjadi DELETE) dan masuk lagi;
+- pembagian nol (unit menjadi NULL);
+- pembulatan HALF_UP;
+- delete dan insert;
+- `validate` menolak drop kolom PK dan target lossy tanpa `schema_cast`.
+
+Uji unit `arus-runtime`: `ExprTest` (5), `TransformTest` (5), `ProtectTest` (11), dan `FlinkParityTest`.
+
+Temuan dan batas:
+
+1. **Presisi timestamp hasil ekspresi adalah milidetik.** Ini batas runtime Calcite. Kolom timestamp yang hanya diteruskan tetap mikrodetik.
+2. **Shading CLI.** Jar CLI memuat Calcite 1.42, Guava 33.4.8, dan Janino 3.1.12 tanpa bentrok kelas. Flink memakai Guava yang di-shade sendiri, dan Debezium tidak membawa Guava. Belum diuji: di cluster Flink, `org.codehaus.janino` termasuk pola parent-first, sehingga Janino dari `lib/` Flink (3.1.10 di 1.20) yang akan dipakai. Ini diperiksa di M1.5 bersama `deploy`.
+3. **Ekspresi dikompilasi dua kali**: sekali di compiler untuk tipe dan pemeriksaan, sekali per subtask di `open()`. Rencana bytecode tidak ikut diserialisasi.
+4. **Lebih ketat dari spec §5.10.** Spec membolehkan cek kesamaan atas field `deterministic` dan `token` di `map`/`filter`. Di dalam satu record, cek itu tidak bermakna: literal berupa plaintext, sedangkan field berisi ciphertext yang terikat ke nama kolomnya. Cek kesamaan baru berguna untuk join atau lookup antar-record, jadi dibuka bersama node yang membutuhkannya.
+5. Metrik `expression_errors_total` baru diuji lewat jalur kode, belum lewat reporter metrik. Reporter datang di M1.4.
 
 ## Struktur repo
 

@@ -9,7 +9,14 @@ Record mengalir dari source lewat `protect` (field sensitif dienkripsi), validas
 - Spesifikasi: [docs/arus-spec.md](docs/arus-spec.md)
 - Riwayat: [docs/archive/gde-spec-v1.md](docs/archive/gde-spec-v1.md) (Generic Decision Engine, konsep pendahulu)
 
-Status pembangunan: [docs/roadmap.md](docs/roadmap.md). M1.1 dan M1.2 sudah jalan: replikasi PostgreSQL → PostgreSQL/MySQL lewat CLI, dengan perlindungan field sensitif (`protect` di source, `decrypt` di sink).
+Status pembangunan: [docs/roadmap.md](docs/roadmap.md). M1.1 sampai M1.3 sudah jalan: replikasi PostgreSQL → PostgreSQL/MySQL lewat CLI, perlindungan field sensitif (`protect` di source, `decrypt` di sink), dan node `filter`, `map`, `schema_cast` dengan ekspresi SQL yang hasilnya sama dengan Flink SQL.
+
+```yaml
+nodes:
+  - { id: not-void, type: filter, where: "status <> 'void'" }
+  - { id: shape, type: map, set: { customer: "UPPER(customer)", unit: "amount / qty" }, drop: [qty] }
+  - { id: fit, type: schema_cast, casts: { amount: "DECIMAL(12, 1)" } }
+```
 
 ```bash
 mvn -B -DskipTests install

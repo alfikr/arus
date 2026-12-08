@@ -11,8 +11,11 @@ import dev.arus.spi.SourcePlugin;
 import dev.arus.runtime.protect.Keyring;
 import dev.arus.runtime.protect.ProtectFunction;
 import dev.arus.runtime.protect.ProtectPlan;
+import dev.arus.runtime.transform.TransformFunction;
+import dev.arus.runtime.transform.TransformNode;
 import dev.arus.spi.RecordDecryptor;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,8 +47,9 @@ public final class Compiler {
         private final List<Problem> problems = new ArrayList<>();
         private PluginRegistry.Installed source, sink;
         private Config sourceConfig, sinkConfig;
-        private Schema sourceSchema, schema, sinkSchema;
+        private Schema sourceSchema, protectedSchema, schema, sinkSchema;
         private ProtectPlan protect;
+        private final List<TransformNode> nodes = new ArrayList<>();
         private RecordDecryptor decryptor = RecordDecryptor.NONE;
         private int sourceParallelism, sinkParallelism;
 
@@ -55,7 +59,7 @@ public final class Compiler {
 
         public boolean hasErrors() { return problems.stream().anyMatch(p -> p.severity() == Problem.Severity.ERROR); }
 
-        /** Schema of the records between source and sink: after protection, before decrypt. */
+        /** Schema of the records entering the sink: after protection and the transform nodes, before decrypt. */
         public Schema schema() { return schema; }
 
         /** Schema as the sink writes it, with its decrypt fields in plain type. */
@@ -76,8 +80,13 @@ public final class Compiler {
                     .setParallelism(sourceParallelism);
             if (protect.active())
                 // Same parallelism and a forward edge: Flink chains it to the source, so plaintext stays in that task.
-                records = records.map(new ProtectFunction(protect), new ArusRecordTypeInfo(schema))
+                records = records.map(new ProtectFunction(protect), new ArusRecordTypeInfo(protectedSchema))
                         .uid(protectUid()).name(protectUid())
+                        .setParallelism(sourceParallelism);
+            // Same parallelism and forward edges: per-row order holds up to the keyBy before the sink.
+            for (TransformNode n : nodes)
+                records = records.flatMap(new TransformFunction(n), new ArusRecordTypeInfo(n.output()))
+                        .uid(n.id()).name(n.id())
                         .setParallelism(sourceParallelism);
             records.keyBy(new UpsertKeySelector(schema))
                     .sinkTo(kp.createSink(new ConnectorContext(sinkId, sinkConfig, sinkParallelism, sinkSchema, schema, decryptor)))
@@ -109,10 +118,9 @@ public final class Compiler {
     public Compilation compile(PipelineDef def) {
         Compilation c = new Compilation(def);
         List<Problem> p = c.problems;
-        if (!def.nodes().isEmpty())
-            p.add(Problem.error("nodes", "transform and evaluation nodes are not supported yet (M1.1: source -> sink)"));
         if (def.source().id().equals(def.sink().id()))
             p.add(Problem.error("sink.id", "node id " + def.sink().id() + " is used twice"));
+        List<Map<String, Object>> nodeDefs = nodeDefs(def, p);
 
         c.source = resolve(def.source(), "source", Descriptor.Kind.SOURCE, p);
         c.sink = resolve(def.sink(), "sink", Descriptor.Kind.SINK, p);
@@ -136,7 +144,7 @@ public final class Compiler {
             p.add(Problem.error("source", "cannot read the source schema: " + e.getMessage()));
             return c;
         }
-        if (!protection(def, c, snk, p)) return c;
+        if (!protection(def, c, snk, nodeDefs, p)) return c;
         p.addAll(((SinkPlugin) c.sink.plugin()).acceptsSchema(c.sinkConfig, c.sinkSchema));
 
         checkReplication(def, c, src, snk, p);
@@ -144,7 +152,8 @@ public final class Compiler {
     }
 
     /** Spec §5.10: protect at the source, decrypt only where the sink asks for it. False when the pipeline cannot go on. */
-    private boolean protection(PipelineDef def, Compilation c, Descriptor.Capabilities snk, List<Problem> p) {
+    private boolean protection(PipelineDef def, Compilation c, Descriptor.Capabilities snk, List<Map<String, Object>> nodeDefs,
+                               List<Problem> p) {
         if (def.sink().raw().containsKey("protect"))
             p.add(Problem.error("sink.protect", "protect belongs to the source: fields are protected where they are read"));
         if (def.source().raw().containsKey("decrypt"))
@@ -153,7 +162,7 @@ public final class Compiler {
         p.addAll(r.problems());
         if (r.plan() == null) return false;
         c.protect = r.plan();
-        c.schema = r.plan().outputSchema();
+        c.protectedSchema = c.schema = r.plan().outputSchema();
         if (r.plan().needsKey()) {
             try {
                 Keyring.parse(secrets.secrets().resolve("source.protect.key", r.plan().keyReference()));
@@ -162,6 +171,7 @@ public final class Compiler {
                 return false;
             }
         }
+        if (nodeDefs == null || !transforms(c, nodeDefs, p)) return false;
         Object d = def.sink().raw().get("decrypt");
         List<String> decrypt = d == null ? List.of() : d instanceof List<?> l ? l.stream().map(String::valueOf).toList() : null;
         if (decrypt == null) {
@@ -174,11 +184,44 @@ public final class Compiler {
             p.add(Problem.error("sink.decrypt", c.sink.descriptor().ref() + " cannot decrypt fields (capability decrypt)"));
             return false;
         }
-        ProtectPlan.DecryptView v = r.plan().decryptView("sink", decrypt);
+        ProtectPlan.DecryptView v = r.plan().decryptView("sink", c.schema, decrypt);
         p.addAll(v.problems());
         if (v.problems().stream().anyMatch(x -> x.severity() == Problem.Severity.ERROR)) return false;
         c.sinkSchema = v.schema();
         c.decryptor = v.decryptor();
+        return true;
+    }
+
+    /** Node definitions with their ids checked; null when the list itself is malformed. */
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> nodeDefs(PipelineDef def, List<Problem> p) {
+        List<Map<String, Object>> r = new ArrayList<>();
+        Set<String> ids = new HashSet<>(List.of(def.source().id(), def.sink().id()));
+        for (int i = 0; i < def.nodes().size(); i++) {
+            Object o = def.nodes().get(i);
+            if (!(o instanceof Map<?, ?> m) || m.get("id") == null || m.get("type") == null) {
+                p.add(Problem.error("nodes[" + i + "]", "a node needs at least id: and type:"));
+                return null;
+            }
+            String id = m.get("id").toString();
+            if (!id.matches("[a-z0-9][a-z0-9-_]*")) p.add(Problem.error("nodes[" + i + "].id", "invalid id " + id + " (use a-z, 0-9, - and _)"));
+            if (!ids.add(id)) p.add(Problem.error("nodes[" + i + "].id", "node id " + id + " is used twice"));
+            r.add((Map<String, Object>) m);
+        }
+        return r;
+    }
+
+    /** Spec §5.2: the built-in transform nodes, in order, each planned against the output of the one before. */
+    private static boolean transforms(Compilation c, List<Map<String, Object>> defs, List<Problem> p) {
+        for (Map<String, Object> d : defs) {
+            String path = "nodes." + d.get("id");
+            TransformNode.Result r = TransformNode.plan(path, c.schema, d);
+            p.addAll(r.problems());
+            p.addAll(TransformNode.unknownCasts(path, c.schema, d));
+            if (r.node() == null || p.stream().anyMatch(x -> x.severity() == Problem.Severity.ERROR)) return false;
+            c.nodes.add(r.node());
+            c.schema = r.node().output();
+        }
         return true;
     }
 
