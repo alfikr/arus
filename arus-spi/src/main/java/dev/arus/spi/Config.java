@@ -15,10 +15,24 @@ public final class Config implements Serializable {
 
     private final String path;
     private final Map<String, Object> values;
+    private final Map<String, Object> raw;
 
-    public Config(String path, Map<String, ?> values) {
+    public Config(String path, Map<String, ?> values) { this(path, values, values); }
+
+    /** @param raw the same config as written, with secret references unresolved */
+    public Config(String path, Map<String, ?> values, Map<String, ?> raw) {
         this.path = path;
         this.values = Collections.unmodifiableMap(new LinkedHashMap<>(values));
+        this.raw = Collections.unmodifiableMap(new LinkedHashMap<>(raw));
+    }
+
+    /**
+     * The value as written in the pipeline, e.g. {@code ${env:DB_PASSWORD}}. A plugin puts this, not the resolved
+     * value, into the job graph and resolves it on the task with {@link Secrets}.
+     */
+    public String reference(String key) {
+        Object v = raw.get(key);
+        return v == null ? null : v.toString();
     }
 
     /** Where this config sits in the pipeline, for {@link Problem} paths. */
@@ -70,7 +84,9 @@ public final class Config implements Serializable {
         Object v = values.get(key);
         if (v == null) return new Config(path + "." + key, Map.of());
         if (!(v instanceof Map<?, ?> m)) throw new ConfigException(path + "." + key + " must be a map");
-        return new Config(path + "." + key, (Map<String, ?>) m);
+        Object r = raw.get(key);
+        Map<String, ?> rawSub = r instanceof Map<?, ?> rm ? (Map<String, ?>) rm : (Map<String, ?>) m;
+        return new Config(path + "." + key, (Map<String, ?>) m, rawSub);
     }
 
     @SuppressWarnings("unchecked")

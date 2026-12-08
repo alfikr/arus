@@ -21,6 +21,9 @@ final class SchemaIO {
                 out.writeInt(f.type().precision());
                 out.writeInt(f.type().scale());
                 out.writeBoolean(f.nullable());
+                Protection pr = f.protection();
+                out.writeByte(pr == null ? -1 : pr.mode().ordinal());
+                if (pr != null) writeType(pr.plainType(), out);
             }
             out.writeInt(t.primaryKey().size());
             for (String k : t.primaryKey()) out.writeUTF(k);
@@ -39,12 +42,10 @@ final class SchemaIO {
                 LogicalType.Kind kind = LogicalType.Kind.valueOf(in.readUTF());
                 int p = in.readInt(), sc = in.readInt();
                 boolean nullable = in.readBoolean();
-                LogicalType type = switch (kind) {
-                    case DECIMAL -> LogicalType.decimal(p, sc);
-                    case TIME, TIMESTAMP, TIMESTAMP_LTZ -> LogicalType.temporal(kind, p);
-                    default -> LogicalType.of(kind);
-                };
-                fields.add(new Schema.Field(fname, type, nullable));
+                LogicalType type = type(kind, p, sc);
+                int mode = in.readByte();
+                Protection pr = mode < 0 ? null : new Protection(Protection.Mode.values()[mode], readType(in));
+                fields.add(new Schema.Field(fname, type, nullable, pr));
             }
             int nk = in.readInt();
             List<String> pk = new ArrayList<>(nk);
@@ -52,5 +53,24 @@ final class SchemaIO {
             tables.add(new Schema.Table(name, fields, pk));
         }
         return new Schema(tables);
+    }
+
+    private static void writeType(LogicalType t, DataOutput out) throws IOException {
+        out.writeUTF(t.kind().name());
+        out.writeInt(t.precision());
+        out.writeInt(t.scale());
+    }
+
+    private static LogicalType readType(DataInput in) throws IOException {
+        LogicalType.Kind kind = LogicalType.Kind.valueOf(in.readUTF());
+        return type(kind, in.readInt(), in.readInt());
+    }
+
+    private static LogicalType type(LogicalType.Kind kind, int p, int sc) {
+        return switch (kind) {
+            case DECIMAL -> LogicalType.decimal(p, sc);
+            case TIME, TIMESTAMP, TIMESTAMP_LTZ -> LogicalType.temporal(kind, p);
+            default -> LogicalType.of(kind);
+        };
     }
 }

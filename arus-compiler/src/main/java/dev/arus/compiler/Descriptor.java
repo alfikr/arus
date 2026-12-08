@@ -46,7 +46,9 @@ public record Descriptor(
             // sink
             String delivery,
             @JsonProperty("upsert_key") Boolean upsertKey,
-            @JsonProperty("schema_evolution") String schemaEvolution) {
+            @JsonProperty("schema_evolution") String schemaEvolution,
+            /** The sink decrypts fields listed in decrypt itself, right before writing (spec §5.10). */
+            Boolean decrypt) {
 
         public int maxParallelism() {
             return parallelism == null || parallelism.max() == null ? Integer.MAX_VALUE : parallelism.max();

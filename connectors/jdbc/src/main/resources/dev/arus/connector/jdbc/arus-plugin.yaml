@@ -7,10 +7,11 @@ flink: ">=1.20 <2.0"
 config_schema:
   required: [url, username]
 capabilities:
-  delivery: idempotent_upsert      # flushed in one transaction before every checkpoint; replay rewrites the same rows
+  delivery: idempotent_upsert      # written in one transaction after each completed checkpoint; replay rewrites the same rows
   upsert_key: true
   operations: [upsert, delete]
   schema_evolution: none           # add_column: M1.4
+  decrypt: true                    # decrypts in the committer, right before the write
 monitors: []
 resources: []
 state_version: 1

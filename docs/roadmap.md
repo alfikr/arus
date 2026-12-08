@@ -32,7 +32,7 @@ Butir terakhir, **restore dengan parallelism berubah** dan **sink yang aman dipu
 | Irisan | Isi | Status |
 |---|---|---|
 | **M1.1 kerangka** | Modul Maven; `arus-spi` (plugin, descriptor, capability, schema logis, `ArusRecord` dengan serializer per schema); compiler pipeline replikasi (source → partisi per `upsert_key` → sink, UID dari `node_id`, pemeriksaan capability dan schema); plugin `cdc-postgres` (FLIP-27 di atas Flink CDC) dan `jdbc` (Sink V2, upsert idempoten, Postgres dan MySQL); CLI `validate` dan `run` lokal; uji end-to-end: snapshot, insert/update/delete, kill -9 lalu restore, restore dengan parallelism berubah | selesai |
-| M1.2 | Perlindungan field (§5.10) di pembungkus source dan sink; `derive`; mode `redact` | |
+| **M1.2 perlindungan field** | Perlindungan field (§5.10) di pembungkus source dan sink; `derive`; mode `redact` | selesai |
 | M1.3 | Node `map`/`filter` dengan evaluator ekspresi dari spike sql-expr; `schema_cast` | |
 | M1.4 | `schema_change` (`fail`/`evolve`/`ignore`), `on_delete`, metrik replikasi, `probe`, monitor slot | |
 | M1.5 | Test kit sebagai alat untuk plugin pihak ketiga (cek shading, uji kesesuaian), CLI `deploy` ke cluster Flink | |
@@ -52,7 +52,49 @@ Temuan yang mengubah desain:
 Risiko terbuka, diuji di M1.4:
 
 - **Transaksi panjang yang melintasi pembacaan chunk.** Posisi event adalah LSN perubahan, bukan LSN commit. Akibatnya perubahan yang ditulis sebelum low watermark chunk tetapi di-commit sesudah chunk dibaca bisa terbuang oleh filter stream. Workload uji hanya punya transaksi pendek.
-- Password sink masih terbawa di job graph (TODO M1.2). Deserializer CDC belum punya metrik (`cdc_skipped_total`). Panjang string belum diperiksa di `acceptsSchema`.
+- Deserializer CDC belum punya metrik (`cdc_skipped_total`). Panjang string belum diperiksa di `acceptsSchema`.
+
+### M1.2: hasil dan temuan
+
+Modul baru `arus-runtime` berisi operator milik engine. Untuk saat ini isinya perlindungan field:
+
+- **Mode.** `randomized` memakai XChaCha20-Poly1305, `deterministic` memakai AES-256-SIV, dan `token` memakai HMAC-SHA256 (37 B). `redact` mengganti pola nik, card (Luhn), email, dan phone dengan penanda dan menghitung metrik `redact_matches_total{field, pattern}`. `drop` membuang field.
+- **Kunci.** Tiap mode punya keyset Tink sendiri dalam satu secret. Isinya dibuat dengan `arus keygen` dan dirujuk lewat `protect.key: ${file:...}`. Kunci tidak pernah ada di definisi pipeline maupun job graph, karena operator membacanya di task.
+- **Associated data** adalah nama kolom. Ciphertext yang dipindah ke kolom lain gagal didekripsi, sedangkan kolom yang sama di dua tabel tetap bisa di-join.
+
+Uji end-to-end (`protectsFieldsFromSourceToSink`):
+
+- **Mode bekerja sesuai spec.** Kartu didekripsi di sink. NIK deterministic: satu ciphertext per NIK. Email randomized: semua berbeda. Phone menjadi token 37 B. Complaint diredaksi dan `card_bin` diturunkan.
+- **PK terlindungi.** Pada tabel dengan PK terlindungi (NIK), update dan delete tetap mengenai baris yang benar lewat ciphertext.
+- **Checkpoint bersih.** Tidak ada plaintext di file checkpoint, termasuk kartu yang didekripsi di sink, dari 124 sampel. Sebagai kontrol, teks hasil redaksi memang terbaca di sana, jadi checkpoint benar-benar memuat record.
+- **Penolakan di `validate`.** `validate` menolak `decrypt` atas token dan pipeline yang melonggarkan tanda katalog.
+
+Uji unit `arus-runtime` (11) mencakup:
+
+- kesetaraan mode dan ukuran ciphertext;
+- ciphertext terikat ke kolomnya, dan kunci lain tidak bisa mendekripsi;
+- pesan error tidak memuat nilai;
+- pola redaksi dan Luhn, batas `derive`;
+- aturan pengetatan katalog;
+- larangan PK randomized atau di-drop;
+- key yang ditulis langsung, bukan referensi, ditolak.
+
+Keputusan dan temuan:
+
+1. **Dekripsi terjadi di committer sink**, bukan di operator sebelum sink. Sink JDBC menyimpan committable di checkpoint (temuan M1.1 no. 1), jadi operator decrypt di depannya akan menaruh plaintext di checkpoint. SPI sekarang memberi sink sebuah `RecordDecryptor` dan dua schema: `schema` adalah tampilan sesudah decrypt, `wireSchema` adalah record yang mengalir. Sink yang mendukungnya menyatakan capability `decrypt: true`.
+2. **Operator protect wajib ter-chain ke source.** Compiler memeriksa job graph dan menolak job bila protect berada di vertex lain, karena dengan begitu plaintext akan menyeberang jaringan.
+3. **`record_id` dibangun ulang.** Bila PK terlindungi, `record_id` dibentuk dari ciphertext PK. Untuk tabel tanpa PK, `record_id` memakai HMAC baris dengan kunci token, bukan SHA-256 plaintext. NIK berentropi rendah bisa ditebak dari hash tanpa kunci.
+4. **PK hanya boleh `deterministic` atau `token`.** Dengan mode lain, baris tidak bisa dicocokkan.
+5. **CLI memasang DRBG** sebagai `SecureRandom` bawaan sebelum provider SUN dimuat, dan operator memperingatkan bila bukan DRBG.
+6. **Secret sink diselesaikan di task.** Password JDBC kini masuk job graph hanya sebagai referensi dan diselesaikan di committer. Password yang ditulis langsung mendapat peringatan.
+
+Batas yang disengaja sampai milestone berikutnya:
+
+- **Katalog schema** dibaca dari file (`--catalog`) sampai control plane memilikinya di M4. Penanda kolom `unreviewed` juga menunggu M4.
+- **`derive`** baru menerima `substr`, `left`, `right`, dan `email_domain`. Bentuk lain menunggu evaluator ekspresi di M1.3. Hasil yang sama dengan nilai utuh dijadikan null dan dihitung di `derive_withheld_total`.
+- **Pemeriksaan compiler atas pemakaian field terlindungi** di `map`/`filter`, `onnx_infer`, evidence, dan sink `dataset`/`signal_store` datang bersama node-node itu (M1.3, M2).
+- **Password source CDC masih ada di job graph.** Builder Flink CDC meminta nilainya saat job dibuat. Perlu pembungkus konfigurasi atau perubahan di Flink CDC.
+- **Rotasi kunci `deterministic`/`token`** lewat State Processor API masih terbuka (D.15).
 
 ## Struktur repo
 

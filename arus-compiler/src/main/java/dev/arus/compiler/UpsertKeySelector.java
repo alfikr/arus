@@ -28,7 +28,11 @@ final class UpsertKeySelector implements KeySelector<ArusRecord, String> {
         int[] idx = keyIndex.get(r.table());
         StringBuilder b = new StringBuilder(r.table());
         if (idx == null || idx.length == 0) return b.append('\u0001').append(r.recordId()).toString();
-        for (int i : idx) b.append('\u0001').append(r.value(i));
+        for (int i : idx) {
+            Object v = r.value(i);
+            // protected key columns are deterministic ciphertext or tokens: compare by content
+            b.append('\u0001').append(v instanceof byte[] a ? java.util.HexFormat.of().formatHex(a) : v);
+        }
         return b.toString();
     }
 }

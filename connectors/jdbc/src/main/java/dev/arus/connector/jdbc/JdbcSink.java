@@ -1,6 +1,7 @@
 package dev.arus.connector.jdbc;
 
 import dev.arus.spi.ArusRecord;
+import dev.arus.spi.RecordDecryptor;
 import dev.arus.spi.Schema;
 import java.util.List;
 import java.util.Map;
@@ -19,17 +20,19 @@ import org.apache.flink.core.io.SimpleVersionedSerializer;
 final class JdbcSink implements Sink<ArusRecord>, SupportsCommitter<Changes> {
     private static final long serialVersionUID = 1L;
 
-    // TODO(M1.2): resolve the password in the committer from a secret reference instead of carrying it in the job graph.
+    /** url, username, password as written: secret references, resolved by the committer on the task. */
     private final Map<String, Object> connection;
     private final List<TablePlan> plans;
     private final int batchSize;
-    private final Schema schema;
+    private final Schema wireSchema;
+    private final RecordDecryptor decryptor;
 
-    JdbcSink(Map<String, Object> connection, List<TablePlan> plans, int batchSize, Schema schema) {
+    JdbcSink(Map<String, Object> connection, List<TablePlan> plans, int batchSize, Schema wireSchema, RecordDecryptor decryptor) {
         this.connection = connection;
         this.plans = plans;
         this.batchSize = batchSize;
-        this.schema = schema;
+        this.wireSchema = wireSchema;
+        this.decryptor = decryptor;
     }
 
     @Override
@@ -41,9 +44,9 @@ final class JdbcSink implements Sink<ArusRecord>, SupportsCommitter<Changes> {
 
     @Override
     public Committer<Changes> createCommitter(CommitterInitContext context) {
-        return new JdbcCommitter(connection, plans, batchSize, context.metricGroup());
+        return new JdbcCommitter(connection, plans, batchSize, decryptor, context.metricGroup());
     }
 
     @Override
-    public SimpleVersionedSerializer<Changes> getCommittableSerializer() { return new Changes.Serializer(schema); }
+    public SimpleVersionedSerializer<Changes> getCommittableSerializer() { return new Changes.Serializer(wireSchema); }
 }

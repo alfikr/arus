@@ -16,6 +16,7 @@
   <dependencies>
     <dependency><groupId>dev.arus</groupId><artifactId>arus-compiler</artifactId></dependency>
     <dependency><groupId>dev.arus</groupId><artifactId>arus-spi</artifactId></dependency>
+    <dependency><groupId>dev.arus</groupId><artifactId>arus-runtime</artifactId></dependency>
     <!-- Built-in plugins ship with the engine (spec §5.7). -->
     <dependency><groupId>dev.arus</groupId><artifactId>arus-connector-cdc-postgres</artifactId></dependency>
     <dependency><groupId>dev.arus</groupId><artifactId>arus-connector-jdbc</artifactId></dependency>

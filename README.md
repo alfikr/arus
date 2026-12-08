@@ -9,12 +9,13 @@ Record mengalir dari source lewat `protect` (field sensitif dienkripsi), validas
 - Spesifikasi: [docs/arus-spec.md](docs/arus-spec.md)
 - Riwayat: [docs/archive/gde-spec-v1.md](docs/archive/gde-spec-v1.md) (Generic Decision Engine, konsep pendahulu)
 
-Status pembangunan: [docs/roadmap.md](docs/roadmap.md). M1.1 sudah jalan: replikasi PostgreSQL → PostgreSQL/MySQL lewat CLI.
+Status pembangunan: [docs/roadmap.md](docs/roadmap.md). M1.1 dan M1.2 sudah jalan: replikasi PostgreSQL → PostgreSQL/MySQL lewat CLI, dengan perlindungan field sensitif (`protect` di source, `decrypt` di sink).
 
 ```bash
 mvn -B -DskipTests install
 java -jar arus-cli/target/arus.jar plugins
-java -jar arus-cli/target/arus.jar validate pipeline.yaml
+java -jar arus-cli/target/arus.jar keygen > pii-key.json      # kunci untuk protect.key: ${file:pii-key.json}
+java -jar arus-cli/target/arus.jar validate pipeline.yaml [--catalog catalog.yaml]
 java -jar arus-cli/target/arus.jar run pipeline.yaml --checkpoints chk/ [--restore latest] [--parallelism N]
 testkit/e2e.sh   # uji end-to-end: database lewat docker compose, kill -9, restore, rescale
 ```

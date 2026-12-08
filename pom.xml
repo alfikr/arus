@@ -11,6 +11,7 @@
 
   <modules>
     <module>arus-spi</module>
+    <module>arus-runtime</module>
     <module>arus-compiler</module>
     <module>connectors/cdc-postgres</module>
     <module>connectors/jdbc</module>
@@ -50,6 +51,16 @@
         <groupId>dev.arus</groupId>
         <artifactId>arus-spi</artifactId>
         <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>dev.arus</groupId>
+        <artifactId>arus-runtime</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.google.crypto.tink</groupId>
+        <artifactId>tink</artifactId>
+        <version>1.16.0</version>
       </dependency>
       <dependency>
         <groupId>dev.arus</groupId>

@@ -7,6 +7,7 @@ import dev.arus.spi.LogicalType;
 import dev.arus.spi.ProbeResult;
 import dev.arus.spi.Problem;
 import dev.arus.spi.Schema;
+import dev.arus.spi.Secrets;
 import dev.arus.spi.SinkPlugin;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -62,6 +63,10 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         if (!c.string("schema_change", "fail").equals("fail"))
             p.add(Problem.error(path + ".schema_change", "only fail is supported yet (evolve and ignore: M1.4)"));
         if (c.integer("batch_size", 500) < 1) p.add(Problem.error(path + ".batch_size", "must be at least 1"));
+        String pw = c.reference("password");
+        if (pw != null && !pw.isEmpty() && !Secrets.isReference(pw))
+            p.add(Problem.warning(path + ".password", "written in the pipeline; use a reference such as ${env:DB_PASSWORD} "
+                    + "so the password stays out of the definition and the job graph"));
         return p;
     }
 
@@ -161,8 +166,11 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         } catch (SQLException e) {
             throw new IllegalStateException("cannot read the target catalog: " + e.getMessage(), e);
         }
-        Map<String, Object> conn = Map.of("url", c.string("url"), "username", c.string("username"),
-                "password", c.string("password", ""));
-        return new JdbcSink(conn, plans, c.integer("batch_size", 500), ctx.schema());
+        // The job graph gets the reference; the committer resolves it on the task.
+        Map<String, Object> conn = new java.util.HashMap<>();
+        conn.put("url", c.reference("url"));
+        conn.put("username", c.reference("username"));
+        conn.put("password", c.reference("password") == null ? "" : c.reference("password"));
+        return new JdbcSink(conn, plans, c.integer("batch_size", 500), ctx.wireSchema(), ctx.decryptor());
     }
 }

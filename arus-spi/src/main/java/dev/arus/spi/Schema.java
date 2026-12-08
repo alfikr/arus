@@ -15,11 +15,16 @@ import java.util.Objects;
 public final class Schema implements Serializable {
     private static final long serialVersionUID = 1L;
 
-    public record Field(String name, LogicalType type, boolean nullable) implements Serializable {
+    /** {@code protection} is null for an ordinary field (spec §5.10). */
+    public record Field(String name, LogicalType type, boolean nullable, Protection protection) implements Serializable {
         public Field {
             Objects.requireNonNull(name);
             Objects.requireNonNull(type);
         }
+
+        public Field(String name, LogicalType type, boolean nullable) { this(name, type, nullable, null); }
+
+        public boolean isProtected() { return protection != null; }
     }
 
     public record Table(String name, List<Field> fields, List<String> primaryKey) implements Serializable {

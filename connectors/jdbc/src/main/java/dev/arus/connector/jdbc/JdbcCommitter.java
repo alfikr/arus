@@ -2,6 +2,8 @@ package dev.arus.connector.jdbc;
 
 import dev.arus.spi.ArusRecord;
 import dev.arus.spi.LogicalType;
+import dev.arus.spi.RecordDecryptor;
+import dev.arus.spi.Secrets;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.sql.Connection;
@@ -35,11 +37,14 @@ final class JdbcCommitter implements Committer<Changes> {
     private final Map<String, Object> connection;
     private final Map<String, TablePlan> plans = new HashMap<>();
     private final int batchSize;
+    private final RecordDecryptor decryptor;
     private final Counter upserts, deletes, transactions;
     private Connection conn;
 
-    JdbcCommitter(Map<String, Object> connection, List<TablePlan> plans, int batchSize, MetricGroup metrics) {
+    JdbcCommitter(Map<String, Object> connection, List<TablePlan> plans, int batchSize, RecordDecryptor decryptor,
+                  MetricGroup metrics) {
         this.connection = connection;
+        this.decryptor = decryptor;
         for (TablePlan p : plans) this.plans.put(p.source(), p);
         this.batchSize = batchSize;
         this.upserts = metrics.counter("arus_sink_upserts_total");
@@ -61,7 +66,10 @@ final class JdbcCommitter implements Committer<Changes> {
             Map<String, PreparedStatement> stmts = new HashMap<>();
             try {
                 int n = 0;
-                for (ArusRecord r : records) {
+                decryptor.open();
+                for (ArusRecord wire : records) {
+                    // decrypt fields listed in decrypt only now, right before the write (spec §5.10)
+                    ArusRecord r = decryptor.decrypt(wire);
                     TablePlan p = plans.get(r.table());
                     if (p == null) throw new IOException("no target for table " + r.table());
                     if (r.op() == ArusRecord.Op.DELETE) {
@@ -94,7 +102,7 @@ final class JdbcCommitter implements Committer<Changes> {
             } finally {
                 for (PreparedStatement ps : stmts.values()) ps.close();
             }
-        } catch (SQLException | RuntimeException e) {
+        } catch (Exception e) {
             rollbackQuietly();
             // The job fails over; the committable is restored with the checkpoint and committed again (spec §5.5).
             throw new IOException("writing " + records.size() + " changes failed: " + rootMessage(e), e);
@@ -154,8 +162,10 @@ final class JdbcCommitter implements Committer<Changes> {
 
     private Connection connection() throws SQLException {
         if (conn == null || conn.isClosed()) {
-            conn = Dialect.connect(String.valueOf(connection.get("url")), String.valueOf(connection.get("username")),
-                    (String) connection.get("password"));
+            Secrets secrets = Secrets.system();
+            conn = Dialect.connect(secrets.resolve("sink.url", (String) connection.get("url")),
+                    secrets.resolve("sink.username", (String) connection.get("username")),
+                    secrets.resolve("sink.password", (String) connection.get("password")));
             conn.setAutoCommit(false);
         }
         return conn;
