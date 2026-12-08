@@ -1,0 +1,29 @@
+# Test kit databases. Local test-only credentials; ports bound to 127.0.0.1 and chosen not to clash.
+name: arus-testkit
+services:
+  postgres:
+    image: postgres:16
+    container_name: arus-testkit-postgres
+    ports: ["127.0.0.1:55510:5432"]
+    environment:
+      POSTGRES_USER: arus
+      POSTGRES_PASSWORD: arus
+      POSTGRES_DB: arus
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=8", "-c", "max_wal_senders=8"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "arus"]
+      interval: 2s
+      retries: 30
+  mysql:
+    image: mysql:8.4
+    container_name: arus-testkit-mysql
+    ports: ["127.0.0.1:55511:3306"]
+    environment:
+      MYSQL_ROOT_PASSWORD: arus
+      MYSQL_USER: arus
+      MYSQL_PASSWORD: arus
+      MYSQL_DATABASE: replica
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-parus"]
+      interval: 2s
+      retries: 60

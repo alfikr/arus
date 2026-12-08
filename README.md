@@ -9,6 +9,16 @@ Record mengalir dari source lewat `protect` (field sensitif dienkripsi), validas
 - Spesifikasi: [docs/arus-spec.md](docs/arus-spec.md)
 - Riwayat: [docs/archive/gde-spec-v1.md](docs/archive/gde-spec-v1.md) (Generic Decision Engine, konsep pendahulu)
 
+Status pembangunan: [docs/roadmap.md](docs/roadmap.md). M1.1 sudah jalan: replikasi PostgreSQL → PostgreSQL/MySQL lewat CLI.
+
+```bash
+mvn -B -DskipTests install
+java -jar arus-cli/target/arus.jar plugins
+java -jar arus-cli/target/arus.jar validate pipeline.yaml
+java -jar arus-cli/target/arus.jar run pipeline.yaml --checkpoints chk/ [--restore latest] [--parallelism N]
+testkit/e2e.sh   # uji end-to-end: database lewat docker compose, kill -9, restore, rescale
+```
+
 Komponen yang direncanakan:
 - `arus-studio`: control plane, editor pipeline, dataset, training, release, route
 - `arus-runtime`: job Flink + ONNX Runtime

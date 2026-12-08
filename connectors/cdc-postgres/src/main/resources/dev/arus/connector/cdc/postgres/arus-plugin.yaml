@@ -1,0 +1,21 @@
+id: arus.cdc-postgres
+version: 0.1.0
+kind: source
+node_type: cdc
+spi: ">=0.1 <1.0"
+flink: ">=1.20 <2.0"
+config_schema:
+  required: [hostname, database, username, tables, slot]
+capabilities:
+  boundedness: unbounded
+  resume: checkpointed
+  ordering: { scope: global, key: null }      # one reader: the change log in commit order
+  parallelism: { max: 1 }
+  record_id: field                            # table + primary key: an update is the same record (spec §5.6)
+  event_time: { configurable: false }
+  operations: [snapshot, insert, update, delete]
+  snapshot: { order: none, end_marker: false }  # end marker: M3 (spec §5.7, spike test-snapshot-end.sh)
+  max_record_bytes: 1048576
+monitors: []                                   # slot_lag: M1.4
+resources: [replication_slot, publication]
+state_version: 1

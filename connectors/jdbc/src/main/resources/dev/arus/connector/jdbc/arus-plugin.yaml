@@ -1,0 +1,16 @@
+id: arus.jdbc
+version: 0.1.0
+kind: sink
+node_type: jdbc
+spi: ">=0.1 <1.0"
+flink: ">=1.20 <2.0"
+config_schema:
+  required: [url, username]
+capabilities:
+  delivery: idempotent_upsert      # flushed in one transaction before every checkpoint; replay rewrites the same rows
+  upsert_key: true
+  operations: [upsert, delete]
+  schema_evolution: none           # add_column: M1.4
+monitors: []
+resources: []
+state_version: 1

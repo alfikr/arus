@@ -1,0 +1,158 @@
+package dev.arus.connector.jdbc;
+
+import dev.arus.spi.LogicalType;
+import dev.arus.spi.LogicalType.Kind;
+import java.util.List;
+import java.util.stream.Collectors;
+
+/** What differs between target databases: identifier quoting, upsert syntax, and type names. */
+enum Dialect {
+    POSTGRES {
+        @Override String quote(String id) { return "\"" + id.replace("\"", "\"\"") + "\""; }
+
+        @Override
+        String upsert(String table, List<String> cols, List<String> placeholders, List<String> key) {
+            String insert = "INSERT INTO " + table + " (" + join(cols) + ") VALUES (" + String.join(", ", placeholders) + ")";
+            List<String> rest = cols.stream().filter(c -> !key.contains(c)).toList();
+            String conflict = " ON CONFLICT (" + join(key) + ") ";
+            if (rest.isEmpty()) return insert + conflict + "DO NOTHING";
+            return insert + conflict + "DO UPDATE SET "
+                    + rest.stream().map(c -> quote(c) + " = EXCLUDED." + quote(c)).collect(Collectors.joining(", "));
+        }
+
+        @Override
+        String placeholder(String targetType) {
+            // pgjdbc sends strings as varchar; these column types need an explicit cast.
+            return switch (targetType) {
+                case "json", "jsonb", "uuid" -> "CAST(? AS " + targetType + ")";
+                default -> "?";
+            };
+        }
+
+        @Override
+        LogicalType map(String type, Integer precision, Integer scale, Integer dtPrecision, String columnType) {
+            return switch (type) {
+                case "bool" -> LogicalType.of(Kind.BOOLEAN);
+                case "int2", "int4" -> LogicalType.of(Kind.INT);
+                case "int8" -> LogicalType.of(Kind.BIGINT);
+                case "float4" -> LogicalType.of(Kind.FLOAT);
+                case "float8" -> LogicalType.of(Kind.DOUBLE);
+                case "numeric" -> precision == null ? LogicalType.decimal(1000, 500) : LogicalType.decimal(precision, scale == null ? 0 : scale);
+                case "text", "varchar", "bpchar", "uuid", "name", "citext" -> LogicalType.of(Kind.STRING);
+                case "json", "jsonb" -> LogicalType.of(Kind.JSON);
+                case "bytea" -> LogicalType.of(Kind.BYTES);
+                case "date" -> LogicalType.of(Kind.DATE);
+                case "time" -> LogicalType.temporal(Kind.TIME, dt(dtPrecision));
+                case "timestamp" -> LogicalType.temporal(Kind.TIMESTAMP, dt(dtPrecision));
+                case "timestamptz" -> LogicalType.temporal(Kind.TIMESTAMP_LTZ, dt(dtPrecision));
+                default -> null;
+            };
+        }
+
+        @Override String columnsQuery() {
+            return "SELECT column_name, udt_name, is_nullable, numeric_precision, numeric_scale, datetime_precision, data_type "
+                    + "FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position";
+        }
+
+        @Override String keyQuery() {
+            return "SELECT a.attname FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid "
+                    + "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                    + "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true "
+                    + "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum "
+                    + "WHERE i.indisprimary AND n.nspname = ? AND t.relname = ? ORDER BY k.ord";
+        }
+    },
+
+    MYSQL {
+        @Override String quote(String id) { return "`" + id.replace("`", "``") + "`"; }
+
+        @Override
+        String upsert(String table, List<String> cols, List<String> placeholders, List<String> key) {
+            String insert = "INSERT INTO " + table + " (" + join(cols) + ") VALUES (" + String.join(", ", placeholders) + ") AS new";
+            List<String> rest = cols.stream().filter(c -> !key.contains(c)).toList();
+            List<String> set = rest.isEmpty() ? List.of(key.get(0)) : rest;   // no-op update keeps the statement valid
+            return insert + " ON DUPLICATE KEY UPDATE "
+                    + set.stream().map(c -> quote(c) + " = new." + quote(c)).collect(Collectors.joining(", "));
+        }
+
+        @Override String placeholder(String targetType) { return "?"; }
+
+        @Override
+        LogicalType map(String type, Integer precision, Integer scale, Integer dtPrecision, String columnType) {
+            return switch (type) {
+                case "tinyint" -> columnType.startsWith("tinyint(1)") ? LogicalType.of(Kind.BOOLEAN) : LogicalType.of(Kind.INT);
+                case "bit" -> columnType.equals("bit(1)") ? LogicalType.of(Kind.BOOLEAN) : null;
+                case "smallint", "mediumint", "int" -> LogicalType.of(Kind.INT);
+                case "bigint" -> LogicalType.of(Kind.BIGINT);
+                case "float" -> LogicalType.of(Kind.FLOAT);
+                case "double" -> LogicalType.of(Kind.DOUBLE);
+                case "decimal" -> LogicalType.decimal(precision, scale == null ? 0 : scale);
+                case "char", "varchar", "tinytext", "text", "mediumtext", "longtext" -> LogicalType.of(Kind.STRING);
+                case "json" -> LogicalType.of(Kind.JSON);
+                case "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob" -> LogicalType.of(Kind.BYTES);
+                case "date" -> LogicalType.of(Kind.DATE);
+                case "time" -> LogicalType.temporal(Kind.TIME, dt0(dtPrecision));
+                case "datetime" -> LogicalType.temporal(Kind.TIMESTAMP, dt0(dtPrecision));
+                case "timestamp" -> LogicalType.temporal(Kind.TIMESTAMP_LTZ, dt0(dtPrecision));
+                default -> null;
+            };
+        }
+
+        @Override String columnsQuery() {
+            return "SELECT column_name, data_type, is_nullable, numeric_precision, numeric_scale, datetime_precision, column_type "
+                    + "FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position";
+        }
+
+        @Override String keyQuery() {
+            return "SELECT column_name FROM information_schema.key_column_usage "
+                    + "WHERE table_schema = ? AND table_name = ? AND constraint_name = 'PRIMARY' ORDER BY ordinal_position";
+        }
+    };
+
+    abstract String quote(String id);
+
+    abstract String upsert(String table, List<String> cols, List<String> placeholders, List<String> key);
+
+    abstract String placeholder(String targetType);
+
+    /** Target column → logical type; null = not supported. */
+    abstract LogicalType map(String type, Integer precision, Integer scale, Integer dtPrecision, String columnType);
+
+    abstract String columnsQuery();
+
+    abstract String keyQuery();
+
+    String join(List<String> cols) { return cols.stream().map(this::quote).collect(Collectors.joining(", ")); }
+
+    String table(String schemaDotTable) {
+        int i = schemaDotTable.indexOf('.');
+        return i < 0 ? quote(schemaDotTable) : quote(schemaDotTable.substring(0, i)) + "." + quote(schemaDotTable.substring(i + 1));
+    }
+
+    static Dialect of(String url) {
+        if (url.startsWith("jdbc:postgresql:")) return POSTGRES;
+        if (url.startsWith("jdbc:mysql:")) return MYSQL;
+        throw new IllegalArgumentException("unsupported JDBC url " + url.replaceAll("//[^@/]*@", "//***@")
+                + " (postgresql and mysql are supported)");
+    }
+
+    /**
+     * Opens a connection whose session reads and writes instants in UTC. Without it MySQL Connector/J converts
+     * an instant to the JVM's local zone before sending it, which shifts TIMESTAMP columns by the zone offset.
+     */
+    static java.sql.Connection connect(String url, String user, String password) throws java.sql.SQLException {
+        java.util.Properties p = new java.util.Properties();
+        p.setProperty("user", user);
+        p.setProperty("password", password == null ? "" : password);
+        if (of(url) == MYSQL) {
+            p.setProperty("connectionTimeZone", "UTC");
+            p.setProperty("forceConnectionTimeZoneToSession", "true");
+            p.setProperty("preserveInstants", "true");
+        }
+        return java.sql.DriverManager.getConnection(url, p);
+    }
+
+    private static int dt(Integer p) { return p == null ? 6 : p; }
+
+    private static int dt0(Integer p) { return p == null ? 0 : p; }
+}
