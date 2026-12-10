@@ -43,6 +43,8 @@ public record Descriptor(
             List<String> operations,
             Snapshot snapshot,
             @JsonProperty("max_record_bytes") Long maxRecordBytes,
+            /** {@code detect}: the source notices schema changes and follows {@code schema_change} (spec §5.8). */
+            @JsonProperty("schema_change") String schemaChange,
             // sink
             String delivery,
             @JsonProperty("upsert_key") Boolean upsertKey,

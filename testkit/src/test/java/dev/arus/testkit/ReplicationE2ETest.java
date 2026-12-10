@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -68,13 +69,14 @@ class ReplicationE2ETest {
             }
         try (Connection c = pg("replica"); Statement st = c.createStatement()) {
             st.execute("CREATE TABLE public.lossy (id bigint PRIMARY KEY, customer text NOT NULL, amount numeric(12,1), "
-                    + "status text, paid boolean, day date, created_at timestamptz(6) NOT NULL, attrs jsonb)");
+                    + "status varchar(10), paid boolean, day date, created_at timestamptz(6) NOT NULL, attrs jsonb)");
         }
         try (Connection c = my(); Statement st = c.createStatement()) {
             st.execute("DROP TABLE IF EXISTS orders, order_items");
-            st.execute("CREATE TABLE orders (id bigint PRIMARY KEY, customer varchar(200) NOT NULL, amount decimal(12,2), "
-                    + "status varchar(50), paid tinyint(1), day date, created_at timestamp(6) NOT NULL, attrs json)");
-            st.execute("CREATE TABLE order_items (order_id bigint, line int, sku varchar(100), qty int NOT NULL, "
+            // the source columns are text: unbounded, so only (medium|long)text holds every value (varchar(n) is lossy)
+            st.execute("CREATE TABLE orders (id bigint PRIMARY KEY, customer mediumtext NOT NULL, amount decimal(12,2), "
+                    + "status mediumtext, paid tinyint(1), day date, created_at timestamp(6) NOT NULL, attrs json)");
+            st.execute("CREATE TABLE order_items (order_id bigint, line int, sku mediumtext, qty int NOT NULL, "
                     + "PRIMARY KEY (order_id, line))");
         }
         try (Connection c = pg("shop"); Statement st = c.createStatement()) {
@@ -101,6 +103,16 @@ class ReplicationE2ETest {
                     + "FROM generate_series(1, " + ORDERS + ") g");
             st.execute("INSERT INTO order_items SELECT g, l, 'SKU-' || ((g * l) % 500), l FROM generate_series(1, "
                     + ORDERS + ") g, generate_series(1, 2) l");
+        }
+    }
+
+    /** Slots hold WAL in the shared test database and count against max_replication_slots. */
+    @AfterAll
+    static void dropSlots() throws Exception {
+        if (work == null) return;
+        try (Connection c = pg("arus"); Statement st = c.createStatement()) {
+            st.execute("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
+                    + "WHERE slot_name LIKE 'arus_e2e%' AND NOT active");
         }
     }
 
@@ -158,6 +170,7 @@ class ReplicationE2ETest {
         assertEquals(1, p.waitFor(), Files.readString(log));
         String out = Files.readString(log);
         assertTrue(out.contains("amount: DECIMAL(12, 2) does not fit numeric"), out);
+        assertTrue(out.contains("status: STRING does not fit varchar (STRING(10))"), out);
 
         ProcessBuilder pb = new ProcessBuilder("java", "-jar", JAR.toString(), "validate", f.toString())
                 .redirectErrorStream(true);

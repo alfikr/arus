@@ -4,6 +4,9 @@ import dev.arus.compiler.Compiler;
 import dev.arus.compiler.PipelineDef;
 import dev.arus.compiler.PluginRegistry;
 import dev.arus.compiler.SecretResolver;
+import dev.arus.spi.Monitor;
+import dev.arus.spi.PipelineStop;
+import dev.arus.spi.ProbeResult;
 import dev.arus.spi.Problem;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -15,14 +18,25 @@ import java.util.stream.Stream;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.util.SerializedThrowable;
 
 /**
  * <pre>
  * arus validate &lt;pipeline.yaml&gt; [--catalog FILE]
+ * arus probe &lt;pipeline.yaml&gt; [--catalog FILE]       connection and prerequisites of source and sink (spec §5.7)
+ * arus monitor &lt;pipeline.yaml&gt; [--catalog FILE]     one round of the source's monitors, e.g. slot lag (spec §5.6)
  * arus run &lt;pipeline.yaml&gt; [--catalog FILE] [--checkpoints DIR] [--restore PATH|latest] [--parallelism N]
+ *          [--metrics-port N] [--monitor-interval SECONDS]
  * arus plugins
  * arus keygen                  key secret for protect.key (spec §5.10), on stdout
  * </pre>
+ * Exit codes: 0 ok, 1 invalid pipeline or failed job, 2 usage, 3 SCHEMA_CHANGED, 4 SOURCE_LOST; {@code monitor}
+ * also 10 for WARN and 11 for CRITICAL.
+ *
+ * {@code run} also stands in for the control plane (M4) where the spec puts work outside the job: it runs the
+ * source's monitors every {@code --monitor-interval} seconds and stops the pipeline with SOURCE_LOST when a monitor
+ * says the source cannot continue; and under {@code schema_change: evolve} it adds new columns to the target and
+ * continues from the last checkpoint with the recompiled pipeline.
  * {@code --catalog} names the schema catalog with the protection marks of the source tables (table → column →
  * mode); the control plane owns it from M4.
  * {@code run} executes on a local Flink MiniCluster in this JVM. Checkpoints are retained when the process
@@ -42,6 +56,8 @@ public final class Main {
             code = switch (args[0]) {
                 case "validate" -> validate(args);
                 case "run" -> run(args);
+                case "probe" -> probe(args);
+                case "monitor" -> monitor(args);
                 case "plugins" -> plugins();
                 case "keygen" -> {
                     System.out.println(dev.arus.runtime.protect.Keyring.generate());
@@ -59,7 +75,10 @@ public final class Main {
 
     static int usage() {
         System.err.println("usage: arus validate <pipeline.yaml> [--catalog FILE]\n"
+                + "       arus probe <pipeline.yaml> [--catalog FILE]\n"
+                + "       arus monitor <pipeline.yaml> [--catalog FILE]\n"
                 + "       arus run <pipeline.yaml> [--catalog FILE] [--checkpoints DIR] [--restore PATH|latest] [--parallelism N]\n"
+                + "                [--metrics-port N] [--monitor-interval SECONDS]\n"
                 + "       arus plugins\n"
                 + "       arus keygen");
         System.exit(2);
@@ -111,6 +130,41 @@ public final class Main {
         return 0;
     }
 
+    static final int SCHEMA_CHANGED = 3, SOURCE_LOST = 4, MONITOR_WARN = 10, MONITOR_CRITICAL = 11;
+
+    static int probe(String[] args) throws IOException {
+        PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
+        Compiler.Compilation c = compiler(args).compile(def);
+        for (Problem p : c.problems()) System.err.println(p);
+        boolean ok = true;
+        for (var e : c.probe().entrySet()) {
+            for (ProbeResult.Check ch : e.getValue().checks())
+                System.out.printf("%-5s %s %s: %s%n", ch.status(), e.getKey(), ch.name(), ch.detail());
+            ok &= e.getValue().ok();
+        }
+        return ok ? 0 : 1;
+    }
+
+    static int monitor(String[] args) throws Exception {
+        PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
+        Compiler.Compilation c = compiler(args).compile(def);
+        int code = 0;
+        for (Monitor m : c.monitors()) {
+            try (m) {
+                Monitor.Result r = m.check();
+                System.out.println(r.level() + " " + m.name() + ": " + r.detail() + " " + r.metrics());
+                int c2 = switch (r.level()) {
+                    case OK, ABSENT -> 0;
+                    case WARN -> MONITOR_WARN;
+                    case CRITICAL -> MONITOR_CRITICAL;
+                    case LOST -> SOURCE_LOST;
+                };
+                if (code != SOURCE_LOST && (c2 == SOURCE_LOST || c2 > code)) code = c2;   // LOST outranks the rest
+            }
+        }
+        return code;
+    }
+
     static int run(String[] args) throws Exception {
         PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
         String par = opt(args, "--parallelism", null);
@@ -132,28 +186,178 @@ public final class Main {
             }
             restore = latest.toString();
         }
+        long monitorEvery = Long.parseLong(opt(args, "--monitor-interval", "30")) * 1000L;
+        String metricsPort = opt(args, "--metrics-port", null);
 
-        Configuration conf = new Configuration();
-        conf.setString("execution.checkpointing.interval", def.runtime().checkpointInterval().toMillis() + "ms");
-        conf.setString("execution.checkpointing.externalized-checkpoint-retention", "RETAIN_ON_CANCELLATION");
-        conf.setString("execution.checkpointing.num-retained", "3");
-        conf.setString("state.checkpoints.dir", checkpoints.toUri().toString());
-        conf.setString("parallelism.default", String.valueOf(def.runtime().parallelism()));
-        conf.setString("taskmanager.numberOfTaskSlots", String.valueOf(Math.max(4, def.runtime().parallelism() + 1)));
-        conf.setString("restart-strategy.type", "fixed-delay");
-        conf.setString("restart-strategy.fixed-delay.attempts", "5");
-        conf.setString("restart-strategy.fixed-delay.delay", "2s");
-        if (restore != null) conf.setString("execution.state-recovery.path", restore);
+        while (true) {
+            Integer lost = checkSourceBeforeStart(c, restore != null);
+            if (lost != null) return lost;
+            Configuration conf = new Configuration();
+            conf.setString("execution.checkpointing.interval", def.runtime().checkpointInterval().toMillis() + "ms");
+            conf.setString("execution.checkpointing.externalized-checkpoint-retention", "RETAIN_ON_CANCELLATION");
+            conf.setString("execution.checkpointing.num-retained", "3");
+            conf.setString("state.checkpoints.dir", checkpoints.toUri().toString());
+            conf.setString("parallelism.default", String.valueOf(def.runtime().parallelism()));
+            conf.setString("taskmanager.numberOfTaskSlots", String.valueOf(Math.max(4, def.runtime().parallelism() + 1)));
+            conf.setString("restart-strategy.type", "fixed-delay");
+            conf.setString("restart-strategy.fixed-delay.attempts", "5");
+            conf.setString("restart-strategy.fixed-delay.delay", "2s");
+            if (metricsPort != null) {
+                conf.setString("metrics.reporter.prom.factory.class", "org.apache.flink.metrics.prometheus.PrometheusReporterFactory");
+                conf.setString("metrics.reporter.prom.port", metricsPort);
+            }
+            if (restore != null) conf.setString("execution.state-recovery.path", restore);
 
-        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment(conf);
-        c.build(env);
-        JobClient job = env.executeAsync(def.ref());
-        System.out.println("arus: " + def.ref() + " running as job " + job.getJobID() + ", parallelism "
-                + def.runtime().parallelism() + (restore != null ? ", restored from " + restore : "")
-                + "; checkpoints in " + checkpoints);
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> job.cancel()));
-        job.getJobExecutionResult().get();
-        return 0;
+            StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment(conf);
+            c.build(env);
+            JobClient job = env.executeAsync(def.ref());
+            System.out.println("arus: " + def.ref() + " running as job " + job.getJobID() + ", parallelism "
+                    + def.runtime().parallelism() + (restore != null ? ", restored from " + restore : "")
+                    + "; checkpoints in " + checkpoints + (metricsPort != null ? "; metrics on port " + metricsPort : ""));
+            Thread hook = new Thread(job::cancel);
+            Runtime.getRuntime().addShutdownHook(hook);
+            SourceWatch watch = new SourceWatch(c.monitors(), monitorEvery, job);
+            watch.start();
+            PipelineStop stop;
+            try {
+                job.getJobExecutionResult().get();
+                return 0;
+            } catch (java.util.concurrent.ExecutionException e) {
+                if (watch.lost != null) {
+                    System.err.println("arus: pipeline stopped: SOURCE_LOST " + watch.lost);
+                    return SOURCE_LOST;
+                }
+                stop = pipelineStop(e);
+                if (stop == null) throw e;
+            } finally {
+                watch.close();
+                Runtime.getRuntime().removeShutdownHook(hook);
+            }
+            System.err.println("arus: pipeline stopped: " + stop.getMessage());
+            switch (stop.status()) {
+                case SCHEMA_CHANGED -> {
+                    System.err.println("arus: make a new pipeline version for the new schema and restore it from the last "
+                            + "checkpoint (run --restore latest); the source position is kept");
+                    return SCHEMA_CHANGED;
+                }
+                case SOURCE_LOST -> { return SOURCE_LOST; }
+                case SCHEMA_EVOLVED -> {
+                    c = evolve(def, args, stop);
+                    if (c == null) return SCHEMA_CHANGED;
+                    Path latest = latestCheckpoint(checkpoints);
+                    restore = latest == null ? null : latest.toString();
+                }
+            }
+        }
+    }
+
+    /**
+     * {@code schema_change: evolve}: the source saw new nullable columns. Recompile against the current catalog, let
+     * the sink add the columns that reach it, and compile once more; that pipeline continues from the last checkpoint.
+     */
+    static Compiler.Compilation evolve(PipelineDef def, String[] args, PipelineStop stop) throws IOException {
+        Compiler compiler = compiler(args);
+        List<String> names = stop.added().stream().map(dev.arus.spi.Schema.Field::name).toList();
+        Compiler.Compilation c = compiler.compile(def);
+        try {
+            List<String> added = c.addColumns(stop.table(), names);
+            System.out.println("arus: schema evolved: " + stop.table() + " " + names + "; added to the target: " + added);
+        } catch (RuntimeException e) {
+            System.err.println("arus: cannot add " + names + " of " + stop.table() + " to the target: " + e.getMessage());
+            return null;
+        }
+        c = compiler.compile(def);
+        for (Problem p : c.problems()) System.err.println(p);
+        return c.hasErrors() ? null : c;
+    }
+
+    /**
+     * Before a start: a source that a monitor reports as lost cannot continue, and neither can a restore whose slot
+     * is gone (the checkpointed position refers to WAL nobody kept). Returns the exit code, or null to go on.
+     */
+    static Integer checkSourceBeforeStart(Compiler.Compilation c, boolean restoring) throws Exception {
+        for (Monitor m : c.monitors()) {
+            try (m) {
+                Monitor.Result r = m.check();
+                if (r.level() == Monitor.Level.LOST || restoring && r.level() == Monitor.Level.ABSENT) {
+                    System.err.println("arus: pipeline stopped: SOURCE_LOST " + r.detail() + "; the source cannot continue "
+                            + "without a gap: drop the slot and start without --restore for a new snapshot");
+                    return SOURCE_LOST;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** The {@link PipelineStop} in a job failure; Flink may hand it over serialized. */
+    static PipelineStop pipelineStop(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause() == t ? null : t.getCause()) {
+            if (t instanceof PipelineStop p) return p;
+            if (t instanceof SerializedThrowable st) {
+                Throwable d = st.deserializeError(Main.class.getClassLoader());
+                if (d != st) return pipelineStop(d);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The source's monitors on a schedule, outside the job (spec §5.6, §5.7). A level change is logged as an event;
+     * LOST cancels the job, which then ends with SOURCE_LOST.
+     */
+    static final class SourceWatch extends Thread implements AutoCloseable {
+        private final List<Monitor> monitors;
+        private final long every;
+        private final JobClient job;
+        private final java.util.Map<String, Monitor.Level> last = new java.util.HashMap<>();
+        volatile String lost;
+        private volatile boolean stopped;
+
+        SourceWatch(List<Monitor> monitors, long every, JobClient job) {
+            super("arus-source-watch");
+            setDaemon(true);
+            this.monitors = monitors;
+            this.every = every;
+            this.job = job;
+        }
+
+        @Override
+        public void run() {
+            while (!stopped && !monitors.isEmpty()) {
+                for (Monitor m : monitors) {
+                    try {
+                        Monitor.Result r = m.check();
+                        Monitor.Level before = last.put(m.name(), r.level());
+                        if (r.level() != before && (before != null || r.level() != Monitor.Level.OK))
+                            System.out.println("arus: event " + m.event() + " " + r.level() + " " + r.detail() + " " + r.metrics());
+                        if (r.level() == Monitor.Level.LOST) {
+                            lost = r.detail();
+                            job.cancel();
+                            return;
+                        }
+                    } catch (Exception e) {
+                        System.err.println("arus: monitor " + m.name() + " failed: " + e.getMessage());
+                    }
+                }
+                try {
+                    Thread.sleep(every);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            stopped = true;
+            interrupt();
+            for (Monitor m : monitors) {
+                try {
+                    m.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     /** Newest {@code chk-N} with a {@code _metadata} file, across all jobs under the directory. */

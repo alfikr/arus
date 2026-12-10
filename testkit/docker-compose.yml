@@ -9,7 +9,7 @@ services:
       POSTGRES_USER: arus
       POSTGRES_PASSWORD: arus
       POSTGRES_DB: arus
-    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=8", "-c", "max_wal_senders=8"]
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=24", "-c", "max_wal_senders=24"]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "arus"]
       interval: 2s

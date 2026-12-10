@@ -15,4 +15,7 @@ public interface ConnectorPlugin {
 
     /** Connects and checks prerequisites (connection, privileges, server settings). */
     ProbeResult probe(Config config);
+
+    /** Checks the control plane runs outside the job (spec §5.7 "Monitor"); each is closed by the caller. */
+    default java.util.List<Monitor> monitors(Config config) { return java.util.List.of(); }
 }

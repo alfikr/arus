@@ -34,7 +34,7 @@ Butir terakhir, **restore dengan parallelism berubah** dan **sink yang aman dipu
 | **M1.1 kerangka** | Modul Maven; `arus-spi` (plugin, descriptor, capability, schema logis, `ArusRecord` dengan serializer per schema); compiler pipeline replikasi (source → partisi per `upsert_key` → sink, UID dari `node_id`, pemeriksaan capability dan schema); plugin `cdc-postgres` (FLIP-27 di atas Flink CDC) dan `jdbc` (Sink V2, upsert idempoten, Postgres dan MySQL); CLI `validate` dan `run` lokal; uji end-to-end: snapshot, insert/update/delete, kill -9 lalu restore, restore dengan parallelism berubah | selesai |
 | **M1.2 perlindungan field** | Perlindungan field (§5.10) di pembungkus source dan sink; `derive`; mode `redact` | selesai |
 | **M1.3 ekspresi dan transform** | Evaluator ekspresi (Calcite → bytecode, subset SQL setara Flink SQL); node `filter`, `map`, `schema_cast`; pemeriksaan field terlindungi di ekspresi; `derive` memakai evaluator | selesai |
-| M1.4 | `schema_change` (`fail`/`evolve`/`ignore`), `on_delete`, metrik replikasi, `probe`, monitor slot | |
+| **M1.4 operasional replikasi** | `schema_change` (`fail`/`evolve`/`ignore`), `on_delete`, metrik replikasi lewat Prometheus, `probe`, monitor slot, panjang string di tipe logis | selesai, dengan satu defect terkonfirmasi (transaksi panjang, lihat temuan) |
 | M1.5 | Test kit sebagai alat untuk plugin pihak ketiga (cek shading, uji kesesuaian), CLI `deploy` ke cluster Flink | |
 
 ### M1.1: hasil dan temuan
@@ -53,6 +53,8 @@ Risiko terbuka, diuji di M1.4:
 
 - **Transaksi panjang yang melintasi pembacaan chunk.** Posisi event adalah LSN perubahan, bukan LSN commit. Akibatnya perubahan yang ditulis sebelum low watermark chunk tetapi di-commit sesudah chunk dibaca bisa terbuang oleh filter stream. Workload uji hanya punya transaksi pendek.
 - Deserializer CDC belum punya metrik (`cdc_skipped_total`). Panjang string belum diperiksa di `acceptsSchema`.
+
+Ketiganya ditangani di M1.4. Risiko transaksi panjang terbukti nyata, lihat temuan M1.4 no. 1.
 
 ### M1.2: hasil dan temuan
 
@@ -150,7 +152,63 @@ Temuan dan batas:
 2. **Shading CLI.** Jar CLI memuat Calcite 1.42, Guava 33.4.8, dan Janino 3.1.12 tanpa bentrok kelas. Flink memakai Guava yang di-shade sendiri, dan Debezium tidak membawa Guava. Belum diuji: di cluster Flink, `org.codehaus.janino` termasuk pola parent-first, sehingga Janino dari `lib/` Flink (3.1.10 di 1.20) yang akan dipakai. Ini diperiksa di M1.5 bersama `deploy`.
 3. **Ekspresi dikompilasi dua kali**: sekali di compiler untuk tipe dan pemeriksaan, sekali per subtask di `open()`. Rencana bytecode tidak ikut diserialisasi.
 4. **Lebih ketat dari spec §5.10.** Spec membolehkan cek kesamaan atas field `deterministic` dan `token` di `map`/`filter`. Di dalam satu record, cek itu tidak bermakna: literal berupa plaintext, sedangkan field berisi ciphertext yang terikat ke nama kolomnya. Cek kesamaan baru berguna untuk join atau lookup antar-record, jadi dibuka bersama node yang membutuhkannya.
-5. Metrik `expression_errors_total` baru diuji lewat jalur kode, belum lewat reporter metrik. Reporter datang di M1.4.
+5. ~~Metrik `expression_errors_total` baru diuji lewat jalur kode.~~ Sejak M1.4 diuji lewat scrape Prometheus.
+
+### M1.4: hasil dan temuan
+
+**Perubahan schema di sumber** (§5.8) terlihat pertama di source: setiap event Debezium membawa schema tabel saat event itu ditulis. `RecordConverter` membandingkannya dengan schema port yang dibaca dari katalog saat job dibangun:
+
+- Kolom port yang tidak ada di event berarti di-drop atau di-rename, dan pipeline berhenti, kecuali event itu lebih tua dari saat job dibangun (LSN di bawah posisi WAL saat build). Event seperti itu muncul saat replay sesudah restore, dari sebelum kolom ditambahkan, dan kolomnya diisi NULL.
+- Kolom yang tidak ada di port adalah kolom baru, dan `schema_change` menentukan reaksinya.
+- Kolom yang tipenya tidak lagi muat (mis. `varchar(20)` → `varchar(50)`, `int` → `text`) selalu menghentikan pipeline.
+
+Pipeline berhenti lewat `PipelineStop` (SPI), turunan `SuppressRestartsException`, sehingga Flink tidak me-restart job yang pasti gagal lagi. CLI melaporkan statusnya dengan kode keluar (3 untuk `SCHEMA_CHANGED`, 4 untuk `SOURCE_LOST`).
+
+- **`fail`**: berhenti dengan `SCHEMA_CHANGED`. Versi pipeline baru di-restore dari checkpoint terakhir, posisi source tetap.
+- **`evolve`**: kolom baru yang nullable menghentikan job dengan `SCHEMA_EVOLVED`. CLI (pengganti control plane sampai M4) mengompilasi ulang, meminta sink menambah kolom (`SinkPlugin.addColumns`, JDBC: `ALTER TABLE ... ADD COLUMN`), lalu melanjutkan dari checkpoint terakhir. Kolom NOT NULL atau bertipe tidak dikenal diperlakukan seperti `fail`. Kolom yang di-drop oleh node `map` atau `protect` tidak ditambahkan.
+- **`ignore`**: kolom baru dibuang dan dihitung di `schema_dropped_columns_total`. Drop dan ganti tipe tetap menghentikan pipeline.
+- Committable sink JDBC kini disimpan bersama schema-nya (versi 2). Committable yang ditulis sebelum perubahan schema dibaca dengan schema lamanya, lalu dipetakan ke schema baru menurut nama kolom.
+
+**`on_delete`** (`delete`, `soft_delete`, `ignore`) sudah ada sejak M1.1, kini diuji. Baris yang di-insert lagi sesudah soft delete kembali hidup: upsert mengosongkan `soft_delete_column`.
+
+**Metrik** (§5.8 "Pemantauan"), diekspor lewat reporter Prometheus Flink (`run --metrics-port`):
+
+- source: `cdc_records_total{op}`, `cdc_skipped_total{op}`, `schema_dropped_columns_total`;
+- sink: `arus_sink_rows_total{op}` (baris yang ditulis), `arus_replication_lag_ms` (waktu commit di target dikurangi waktu commit di sumber, untuk perubahan tertua di transaksi terakhir), `arus_sink_rejected_total{reason}`;
+- node: `expression_errors_total{node_id, error}`, metrik protect dari M1.2.
+
+Deserializer Flink CDC tidak punya `open()`, jadi tidak pernah menerima metric group. Plugin membungkus source Flink CDC (`MeteredSource`) yang menyerahkan metric group reader ke deserializer. Split, state enumerator, dan serializer-nya tetap milik source, sehingga checkpoint tidak berubah.
+
+**Error sink tanpa nilai.** Pesan database sering mengutip isi baris ("Failing row contains (...)", "Duplicate entry '...'"), dan di committer baris itu bisa memuat field yang baru didekripsi. Sebelum M1.4 pesan itu ikut ke log. Sekarang yang dicatat hanya SQLState, nama alasan (mis. `not_null_violation`), dan tabel, kolom, atau constraint bila driver memberikannya secara terstruktur. Exception asli tidak dirantai, karena Flink mencetak seluruh rantai cause.
+
+**`probe`** (`arus probe`):
+
+- source: koneksi, `wal_level`, atribut REPLICATION, hak SELECT atas tabel, publication (ada dan lengkap, atau bisa dibuat karena user pemilik tabel), slot (bebas, atau ada dan belum hilang), dan peringatan bila `max_slot_wal_keep_size` tidak dibatasi;
+- sink: koneksi, tabel target ada, hak INSERT/UPDATE/DELETE, dan kepemilikan tabel bila `schema_change: evolve`. Di MySQL baru keberadaan tabel yang diperiksa.
+
+**Monitor slot** (`slot_lag`, §5.6) dijalankan di luar job: `arus monitor` sekali jalan (bisa saat job mati), dan `arus run` menjalankannya berkala (`--monitor-interval`). Levelnya: `WARN` pada `warn_lag_mb` atau `warn_inactive_min` tanpa reader, `CRITICAL` pada `critical_lag_mb` atau `wal_status = unreserved`, `LOST` pada `wal_status = lost`. `LOST` menghentikan pipeline dengan `SOURCE_LOST`, dan `run --restore` menolak mulai bila slot hilang atau sudah tidak ada. Event dicatat sebagai `arus.source.slot_lagging`.
+
+**Panjang string.** `STRING` kini membawa panjang maksimum (`varchar(n)` menjadi STRING(n), `text` tanpa batas). `acceptsSchema` menolak `text` ke `varchar(200)`. Jalan resminya `schema_cast` ke `VARCHAR(n)`, yang memotong seperti Flink. Di MySQL, `text` dihitung 16.383 karakter (65.535 byte dibagi 4 untuk utf8mb4), sedangkan `mediumtext` dan `longtext` dianggap tanpa batas karena di atas `max_record_bytes`. Evaluator mengikuti Flink: STRING adalah VARCHAR(2147483647), literal adalah CHAR(n). `FlinkParityTest` kini 75 ekspresi, 0 selisih.
+
+**Uji end-to-end** (`OperationsE2ETest`, database sendiri `ops_src`/`ops_dst`):
+
+- `probeAndSlotMonitor`: probe lolos dan gagal dengan pesan yang jelas; monitor `ABSENT` sebelum start, `WARN` sesudah job mati dan WAL bertambah, `LOST` sesudah slot di-invalidate (`max_slot_wal_keep_size` 32 MB); `run --restore` keluar dengan `SOURCE_LOST` tanpa memulai job.
+- `schemaChangesAtTheSource`: tiga pipeline atas satu tabel. `fail` berhenti (kode 3) tanpa nilai di log, lalu versi barunya di-restore dari checkpoint dan sama dengan sumber. `evolve` menambah kolom di target dan terus jalan. `ignore` membuang kolom dan mencatat metriknya. Drop kolom menghentikan pipeline yang membaca kolom itu.
+- `onDeleteAndExpressionMetrics`: `soft_delete` dan `ignore`, plus metrik dari scrape Prometheus (`arus_sink_rows_total`, `cdc_records_total`, `expression_errors_total`).
+
+Temuan:
+
+1. **Defect terkonfirmasi: perubahan dari transaksi panjang yang melintasi pembacaan chunk hilang.** Uji `longTransactionAcrossAChunkRead`: transaksi mengubah baris sebelum chunk-nya dibaca snapshot, lalu commit sesudahnya. Snapshot membaca nilai lama (perubahan belum terlihat). Posisi event perubahan adalah LSN perubahan, yang lebih kecil dari high watermark chunk, sehingga filter stream Flink CDC 3.4 membuangnya. Target menyimpan nilai lama selamanya (1, padahal sumber 42). Perbaikannya ada di Flink CDC: posisi pembanding harus LSN commit transaksi, atau low watermark chunk harus memperhitungkan transaksi yang sedang berjalan. Uji ini dijalankan dengan `-De2e.knownDefects=true` dan akan lulus begitu defect diperbaiki. Sampai saat itu, snapshot awal aman hanya bila tidak ada transaksi tulis yang lebih panjang dari pembacaan satu chunk.
+2. **`map` tidak menghitung kolom turunan untuk delete.** Delete dari PostgreSQL hanya membawa key, sehingga ekspresi atas kolom lain menghasilkan error palsu. Kolom turunan pada delete kini NULL; key tidak bisa diubah `map`. Error pada before image tidak dihitung dua kali.
+3. **Slot uji habis.** Batas `max_replication_slots` 8 di compose terlampaui oleh slot sisa uji. Batasnya dinaikkan menjadi 24, dan setiap kelas uji membuang slotnya sesudah selesai.
+4. Flink 1.20 mendaftarkan ulang `pendingCommittables` di committer sink pada setiap checkpoint dan memperingatkan duplikatnya. Logger itu diturunkan ke ERROR di CLI.
+5. Log Flink memuat `NoSuchMethodError: commons.lang3.Range.of` saat membuat JSON plan (commons-lang3 3.12 dari Flink, sedangkan pemanggilnya butuh 3.13). Job tidak terpengaruh. Belum ditelusuri.
+
+Batas yang disengaja:
+
+- Deteksi drop kolom bergantung pada adanya event untuk tabel itu. Monitor dan peringatan editor untuk kolom baru yang belum ditinjau (`unreviewed`, §5.10) datang di M4. Sampai saat itu kolom baru di bawah `evolve` mengalir tanpa perlindungan kecuali katalog sudah menandainya.
+- Dengan `schema_change: evolve`, CLI yang mengompilasi ulang dan me-restore. Di cluster Flink tugas itu milik control plane (M4) atau `deploy` (M1.5).
+- `arus_sink_rejected_total` menghitung satu baris per transaksi yang gagal (baris yang ditolak database). Baris lain di transaksi itu tidak ditolak, hanya di-rollback. Job tetap gagal dan mengulang. Belum ada dead-letter, dan spec tidak memintanya.
 
 ## Struktur repo
 

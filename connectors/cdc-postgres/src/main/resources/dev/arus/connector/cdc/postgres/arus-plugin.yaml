@@ -16,6 +16,7 @@ capabilities:
   operations: [snapshot, insert, update, delete]
   snapshot: { order: none, end_marker: false }  # end marker: M3 (spec §5.7, spike test-snapshot-end.sh)
   max_record_bytes: 1048576
-monitors: []                                   # slot_lag: M1.4
+  schema_change: detect                       # compares each event's schema with the port schema (spec §5.8)
+monitors: [slot_lag]                             # outside the job: slot lag, reader, invalidation (spec §5.6)
 resources: [replication_slot, publication]
 state_version: 1

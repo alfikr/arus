@@ -60,6 +60,7 @@ class FlinkParityTest {
             "CAST(amt AS DECIMAL(5, 1))", "CAST(amt AS DECIMAL(14, 4))", "CAST(i AS BIGINT)", "CAST(i AS DOUBLE)",
             "CAST(s2 AS DOUBLE)", "CAST(s2 AS DECIMAL(10, 3))", "CAST(dt AS VARCHAR)", "CAST(ts AS DATE)",
             "CAST(b AS VARCHAR)", "CAST(amt AS VARCHAR)", "CAST(i AS STRING)", "CAST(amt AS STRING)",
+            "CAST(s AS VARCHAR(3))", "UPPER(CAST(s AS VARCHAR(4)))", "CAST(s AS VARCHAR(3)) || CAST(s2 AS VARCHAR(2))",
             // strings
             "UPPER(s)", "LOWER(s)", "TRIM(s)", "TRIM(LEADING ' ' FROM s)", "CHAR_LENGTH(s)", "SUBSTRING(s FROM 2 FOR 3)",
             "SUBSTRING(s FROM 2)", "s || '-' || CAST(i AS VARCHAR)", "POSITION('b' IN s)", "REPLACE(s, 'a', 'A')",
@@ -167,7 +168,8 @@ class FlinkParityTest {
 
     static String flinkName(LogicalType t) {
         return switch (t.kind()) {
-            case STRING, JSON -> "STRING";
+            case STRING -> t.bounded() ? "VARCHAR(" + t.precision() + ")" : "STRING";
+            case JSON -> "STRING";
             case BYTES -> "BYTES";
             case DECIMAL -> "DECIMAL(" + t.precision() + ", " + t.scale() + ")";
             case TIMESTAMP -> "TIMESTAMP(" + t.precision() + ")";
@@ -177,9 +179,10 @@ class FlinkParityTest {
         };
     }
 
-    /** Flink keeps literal strings as CHAR(n)/VARCHAR(n); Arus has one text type. */
+    /** Arus has one text type with an optional length: Flink's CHAR(n) and VARCHAR(n) are both STRING(n). */
     static boolean sameType(String flink, String arus) {
-        if (arus.equals("STRING")) return flink.startsWith("STRING") || flink.startsWith("VARCHAR") || flink.startsWith("CHAR");
+        if (arus.equals("STRING")) return flink.equals("STRING") || flink.equals("VARCHAR(2147483647)");
+        if (arus.startsWith("VARCHAR(")) return flink.equals(arus) || flink.equals(arus.substring(3));
         return flink.equals(arus);
     }
 }

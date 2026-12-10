@@ -9,6 +9,8 @@ import java.util.Objects;
  * Java value per kind: BOOLEAN Boolean, INT Integer, BIGINT Long, FLOAT Float, DOUBLE Double,
  * DECIMAL BigDecimal, STRING String, BYTES byte[], DATE LocalDate, TIME LocalTime (micros),
  * TIMESTAMP LocalDateTime (no zone), TIMESTAMP_LTZ Instant, JSON String (raw JSON text).
+ *
+ * STRING may carry a maximum length in characters ({@link #string(int)}); {@link #of(Kind) of(STRING)} is unbounded.
  */
 public final class LogicalType implements Serializable {
     private static final long serialVersionUID = 1L;
@@ -16,7 +18,10 @@ public final class LogicalType implements Serializable {
     public enum Kind { BOOLEAN, INT, BIGINT, FLOAT, DOUBLE, DECIMAL, STRING, BYTES, DATE, TIME, TIMESTAMP, TIMESTAMP_LTZ, JSON }
 
     private final Kind kind;
-    /** DECIMAL precision, or fractional-second digits for TIME/TIMESTAMP/TIMESTAMP_LTZ; -1 when unused. */
+    /**
+     * DECIMAL precision, fractional-second digits for TIME/TIMESTAMP/TIMESTAMP_LTZ, maximum length in characters for
+     * STRING; -1 when unused (for STRING: unbounded).
+     */
     private final int precision;
     /** DECIMAL scale; -1 when unused. */
     private final int scale;
@@ -41,6 +46,14 @@ public final class LogicalType implements Serializable {
         return new LogicalType(Kind.DECIMAL, precision, scale);
     }
 
+    /** Text of at most {@code maxLength} characters, as in {@code varchar(n)}; negative means unbounded. */
+    public static LogicalType string(int maxLength) {
+        return new LogicalType(Kind.STRING, maxLength < 0 ? -1 : maxLength, -1);
+    }
+
+    /** STRING with a maximum length. */
+    public boolean bounded() { return kind == Kind.STRING && precision >= 0; }
+
     public static LogicalType temporal(Kind kind, int fractionalDigits) {
         if (kind != Kind.TIME && kind != Kind.TIMESTAMP && kind != Kind.TIMESTAMP_LTZ)
             throw new IllegalArgumentException(kind + " has no fractional seconds");
@@ -61,6 +74,7 @@ public final class LogicalType implements Serializable {
             return switch (kind) {
                 case DECIMAL -> target.scale >= scale && target.precision - target.scale >= precision - scale;
                 case TIME, TIMESTAMP, TIMESTAMP_LTZ -> target.precision >= precision;
+                case STRING -> !target.bounded() || bounded() && precision <= target.precision;
                 default -> true;
             };
         }
@@ -69,7 +83,7 @@ public final class LogicalType implements Serializable {
                     || (target.kind == Kind.DECIMAL && target.precision - target.scale >= 10);
             case BIGINT -> target.kind == Kind.DECIMAL && target.precision - target.scale >= 19;
             case FLOAT -> target.kind == Kind.DOUBLE;
-            case JSON -> target.kind == Kind.STRING;
+            case JSON -> target.kind == Kind.STRING && !target.bounded();
             default -> false;
         };
     }
@@ -84,6 +98,7 @@ public final class LogicalType implements Serializable {
         return switch (kind) {
             case DECIMAL -> "DECIMAL(" + precision + ", " + scale + ")";
             case TIME, TIMESTAMP, TIMESTAMP_LTZ -> kind + "(" + precision + ")";
+            case STRING -> bounded() ? "STRING(" + precision + ")" : "STRING";
             default -> kind.name();
         };
     }

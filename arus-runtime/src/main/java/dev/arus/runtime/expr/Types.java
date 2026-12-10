@@ -28,7 +28,8 @@ final class Types {
             case FLOAT -> tf.createSqlType(SqlTypeName.REAL);
             case DOUBLE -> tf.createSqlType(SqlTypeName.DOUBLE);
             case DECIMAL -> tf.createSqlType(SqlTypeName.DECIMAL, t.precision(), t.scale());
-            case STRING, JSON -> tf.createSqlType(SqlTypeName.VARCHAR);
+            case STRING -> t.bounded() ? tf.createSqlType(SqlTypeName.VARCHAR, t.precision()) : tf.createSqlType(SqlTypeName.VARCHAR);
+            case JSON -> tf.createSqlType(SqlTypeName.VARCHAR);
             case BYTES -> tf.createSqlType(SqlTypeName.VARBINARY);
             case DATE -> tf.createSqlType(SqlTypeName.DATE);
             case TIME -> tf.createSqlType(SqlTypeName.TIME, Math.min(3, t.precision()));
@@ -45,7 +46,9 @@ final class Types {
             case REAL, FLOAT -> LogicalType.of(Kind.FLOAT);
             case DOUBLE -> LogicalType.of(Kind.DOUBLE);
             case DECIMAL -> LogicalType.decimal(t.getPrecision(), t.getScale());
-            case CHAR, VARCHAR -> LogicalType.of(Kind.STRING);
+            // Flink: STRING is VARCHAR(Integer.MAX_VALUE); a literal is CHAR(n), and functions keep declared lengths
+            case CHAR, VARCHAR -> LogicalType.string(t.getPrecision() == RelDataType.PRECISION_NOT_SPECIFIED
+                    || t.getPrecision() >= FlinkTypeSystem.MAX_LENGTH ? -1 : t.getPrecision());
             case BINARY, VARBINARY -> LogicalType.of(Kind.BYTES);
             case DATE -> LogicalType.of(Kind.DATE);
             case TIME -> LogicalType.temporal(Kind.TIME, t.getPrecision());

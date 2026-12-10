@@ -10,7 +10,7 @@ capabilities:
   delivery: idempotent_upsert      # written in one transaction after each completed checkpoint; replay rewrites the same rows
   upsert_key: true
   operations: [upsert, delete]
-  schema_evolution: none           # add_column: M1.4
+  schema_evolution: add_column     # schema_change: evolve adds new nullable columns (ALTER TABLE ... ADD COLUMN)
   decrypt: true                    # decrypts in the committer, right before the write
 monitors: []
 resources: []

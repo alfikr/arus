@@ -160,7 +160,9 @@ public final class ProtectPlan implements Serializable {
                         p.add(Problem.error(at + ".patterns", e.getMessage()));
                     }
                     ops.add(REDACT); pats.add(ps);
-                    fieldsOut.add(new Schema.Field(f.name(), f.type(), f.nullable(), new Protection(m, f.type())));
+                    // a marker can be longer than the text it replaces: redacted text has no length bound
+                    LogicalType rt = f.type().kind() == LogicalType.Kind.STRING ? LogicalType.of(LogicalType.Kind.STRING) : f.type();
+                    fieldsOut.add(new Schema.Field(f.name(), rt, f.nullable(), new Protection(m, rt)));
                 } else {
                     needsKey = true;
                     ops.add(ENCRYPT); pats.add(null);

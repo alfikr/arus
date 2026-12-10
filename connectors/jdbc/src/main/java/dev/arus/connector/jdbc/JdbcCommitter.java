@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import org.apache.flink.api.connector.sink2.Committer;
 import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.MetricGroup;
 
 /**
@@ -38,7 +39,13 @@ final class JdbcCommitter implements Committer<Changes> {
     private final Map<String, TablePlan> plans = new HashMap<>();
     private final int batchSize;
     private final RecordDecryptor decryptor;
+    private final MetricGroup metrics;
     private final Counter upserts, deletes, transactions;
+    /** Rows written per source operation: snapshot, insert, update, delete (spec §5.8 "Pemantauan"). */
+    private final Map<ArusRecord.Op, Counter> rows = new java.util.EnumMap<>(ArusRecord.Op.class);
+    private final Map<String, Counter> rejected = new HashMap<>();
+    /** Replication lag of the last transaction: commit time minus the source commit time of its oldest change. */
+    private volatile long lagMs = -1;
     private Connection conn;
 
     JdbcCommitter(Map<String, Object> connection, List<TablePlan> plans, int batchSize, RecordDecryptor decryptor,
@@ -47,9 +54,23 @@ final class JdbcCommitter implements Committer<Changes> {
         this.decryptor = decryptor;
         for (TablePlan p : plans) this.plans.put(p.source(), p);
         this.batchSize = batchSize;
+        this.metrics = metrics;
         this.upserts = metrics.counter("arus_sink_upserts_total");
         this.deletes = metrics.counter("arus_sink_deletes_total");
         this.transactions = metrics.counter("arus_sink_transactions_total");
+        for (ArusRecord.Op op : ArusRecord.Op.values())
+            rows.put(op, metrics.addGroup("op", opName(op)).counter("arus_sink_rows_total"));
+        metrics.gauge("arus_replication_lag_ms", (Gauge<Long>) () -> lagMs);
+    }
+
+    static String opName(ArusRecord.Op op) {
+        return switch (op) {
+            case NONE -> "none";
+            case READ -> "snapshot";
+            case CREATE -> "insert";
+            case UPDATE -> "update";
+            case DELETE -> "delete";
+        };
     }
 
     @Override
@@ -66,12 +87,17 @@ final class JdbcCommitter implements Committer<Changes> {
             Map<String, PreparedStatement> stmts = new HashMap<>();
             try {
                 int n = 0;
+                long oldestChange = Long.MAX_VALUE;
                 decryptor.open();
                 for (ArusRecord wire : records) {
                     // decrypt fields listed in decrypt only now, right before the write (spec §5.10)
                     ArusRecord r = decryptor.decrypt(wire);
                     TablePlan p = plans.get(r.table());
                     if (p == null) throw new IOException("no target for table " + r.table());
+                    // rows written, per source operation; a delete under on_delete: ignore writes nothing
+                    if (r.op() != ArusRecord.Op.DELETE || p.deleteSql() != null || p.softDeleteSql() != null) rows.get(r.op()).inc();
+                    // snapshot rows carry the time they were read, not a commit time: no replication lag
+                    if (!r.snapshot() && r.committedAt() != ArusRecord.NO_TIME) oldestChange = Math.min(oldestChange, r.committedAt());
                     if (r.op() == ArusRecord.Op.DELETE) {
                         if (p.deleteSql() != null) {
                             PreparedStatement ps = stmts.computeIfAbsent(p.deleteSql(), s -> prepare(c, s));
@@ -99,13 +125,19 @@ final class JdbcCommitter implements Committer<Changes> {
                 for (PreparedStatement ps : stmts.values()) ps.executeBatch();
                 c.commit();
                 transactions.inc();
+                if (oldestChange != Long.MAX_VALUE) lagMs = Math.max(0, System.currentTimeMillis() - oldestChange);
             } finally {
                 for (PreparedStatement ps : stmts.values()) ps.close();
             }
         } catch (Exception e) {
             rollbackQuietly();
+            String reason = SqlErrors.reason(SqlErrors.root(e));
+            rejected.computeIfAbsent(reason, x -> metrics.addGroup("reason", x).counter("arus_sink_rejected_total")).inc();
             // The job fails over; the committable is restored with the checkpoint and committed again (spec §5.5).
-            throw new IOException("writing " + records.size() + " changes failed: " + rootMessage(e), e);
+            // Not chained to e: database messages quote row values, which may be decrypted fields (spec §5.10).
+            IOException io = new IOException("writing " + records.size() + " changes failed: " + SqlErrors.describe(e));
+            io.setStackTrace(e.getStackTrace());
+            throw io;
         }
     }
 
@@ -113,7 +145,7 @@ final class JdbcCommitter implements Committer<Changes> {
         try {
             return c.prepareStatement(sql);
         } catch (SQLException e) {
-            throw new IllegalStateException(e.getMessage(), e);
+            throw new IllegalStateException(SqlErrors.describe(e));
         }
     }
 
@@ -182,16 +214,6 @@ final class JdbcCommitter implements Committer<Changes> {
         } catch (SQLException ignored) {
         }
         conn = null;
-    }
-
-    private static String rootMessage(Throwable e) {
-        Throwable t = e;
-        while (t.getCause() != null && t.getCause() != t) {
-            if (t instanceof SQLException s && s.getNextException() != null) return s.getNextException().getMessage();
-            t = t.getCause();
-        }
-        if (t instanceof SQLException s && s.getNextException() != null) return s.getNextException().getMessage();
-        return t.getMessage();
     }
 
     @Override

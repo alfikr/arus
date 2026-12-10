@@ -3,11 +3,13 @@ package dev.arus.connector.cdc.postgres;
 import dev.arus.spi.ArusRecord;
 import dev.arus.spi.Config;
 import dev.arus.spi.ConnectorContext;
+import dev.arus.spi.Monitor;
 import dev.arus.spi.ProbeResult;
 import dev.arus.spi.Problem;
 import dev.arus.spi.Schema;
 import dev.arus.spi.SourcePlugin;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -34,7 +36,7 @@ import org.apache.flink.cdc.connectors.postgres.source.PostgresSourceBuilder.Pos
  *   tables: [public.orders, public.order_items]
  *   operations: [snapshot, insert, update, delete]
  *   snapshot: { mode: initial }          # initial | never
- *   slot: { name: arus_orders }
+ *   slot: { name: arus_orders, warn_lag_mb: 512, critical_lag_mb: 4096, warn_inactive_min: 15 }
  *   publication: arus_orders              # default arus_&lt;slot&gt;; created for the listed tables only
  *   chunk_size: 8096
  * </pre>
@@ -58,6 +60,13 @@ public final class PostgresCdcPlugin implements SourcePlugin {
         if (!c.sub("slot").has("name")) p.add(Problem.error(c.path() + ".slot.name", "is required"));
         else if (!c.sub("slot").string("name").matches("[a-z0-9_]{1,63}"))
             p.add(Problem.error(c.path() + ".slot.name", "lower-case letters, digits and _ only (PostgreSQL slot names)"));
+        try {
+            SlotMonitor.Thresholds th = SlotMonitor.Thresholds.of(c.sub("slot"));
+            if (th.warnLagBytes() > th.criticalLagBytes())
+                p.add(Problem.error(c.path() + ".slot.warn_lag_mb", "must not be above critical_lag_mb"));
+        } catch (IllegalArgumentException | Config.ConfigException e) {
+            p.add(Problem.error(c.path() + ".slot", e.getMessage()));
+        }
         List<String> ops = operations(c);
         for (String o : ops)
             if (!OPERATIONS.contains(o)) p.add(Problem.error(c.path() + ".operations", "unknown operation " + o));
@@ -74,31 +83,115 @@ public final class PostgresCdcPlugin implements SourcePlugin {
         return c.has("operations") ? c.strings("operations") : List.of("snapshot", "insert", "update", "delete");
     }
 
+    /**
+     * Everything the source needs from the database (spec §5.7 {@code probe}): logical WAL, the REPLICATION
+     * attribute, readable tables, the slot (free, or existing and usable), and the publication (existing with all
+     * tables, or creatable because the user owns them). {@code max_slot_wal_keep_size} unset is a warning: it is the
+     * last guard against a stopped pipeline filling the database's disk (spec §5.6).
+     */
     @Override
     public ProbeResult probe(Config c) {
         List<ProbeResult.Check> checks = new ArrayList<>();
         try (Connection conn = PgCatalog.connect(c); Statement st = conn.createStatement()) {
             checks.add(new ProbeResult.Check("connection", true, conn.getMetaData().getDatabaseProductVersion()));
-            try (ResultSet rs = st.executeQuery("SHOW wal_level")) {
-                rs.next();
-                String wal = rs.getString(1);
-                checks.add(new ProbeResult.Check("wal_level", wal.equals("logical"), "wal_level=" + wal + " (needs logical)"));
-            }
-            try (ResultSet rs = st.executeQuery("SELECT rolreplication OR rolsuper FROM pg_roles WHERE rolname = current_user")) {
-                rs.next();
-                checks.add(new ProbeResult.Check("replication_privilege", rs.getBoolean(1), "REPLICATION role attribute"));
-            }
+            String wal = one(st, "SHOW wal_level");
+            checks.add(new ProbeResult.Check("wal_level", wal.equals("logical"), "wal_level=" + wal + " (needs logical)"));
+            boolean superuser = "t".equals(one(st, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"));
+            checks.add(new ProbeResult.Check("replication_privilege",
+                    "t".equals(one(st, "SELECT rolreplication OR rolsuper FROM pg_roles WHERE rolname = current_user")),
+                    "REPLICATION role attribute"));
+            List<String> tables = c.strings("tables");
             try {
                 PgCatalog.read(c);
-                checks.add(new ProbeResult.Check("tables", true, String.join(", ", c.strings("tables"))));
+                List<String> unreadable = new ArrayList<>(), notOwned = new ArrayList<>();
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT has_table_privilege(?::regclass, 'SELECT'), pg_has_role(c.relowner, 'USAGE') "
+                                + "FROM pg_class c WHERE c.oid = ?::regclass")) {
+                    for (String t : tables) {
+                        ps.setString(1, t);
+                        ps.setString(2, t);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            rs.next();
+                            if (!rs.getBoolean(1)) unreadable.add(t);
+                            if (!rs.getBoolean(2)) notOwned.add(t);
+                        }
+                    }
+                }
+                checks.add(new ProbeResult.Check("tables", unreadable.isEmpty(), unreadable.isEmpty()
+                        ? String.join(", ", tables) : "no SELECT privilege on " + unreadable + " (needed for the snapshot)"));
+                checks.add(publication(conn, c, tables, notOwned, superuser));
             } catch (IllegalArgumentException e) {
                 checks.add(new ProbeResult.Check("tables", false, e.getMessage()));
             }
+            checks.add(slot(conn, c));
+            String keep = one(st, "SHOW max_slot_wal_keep_size");
+            checks.add(keep.equals("-1")
+                    ? ProbeResult.Check.warn("max_slot_wal_keep_size", "-1 (unlimited): a stopped pipeline's slot can hold "
+                            + "WAL until the disk is full; set a limit as the last guard (spec §5.6)")
+                    : new ProbeResult.Check("max_slot_wal_keep_size", true, keep));
         } catch (Exception e) {
             checks.add(new ProbeResult.Check("connection", false, e.getMessage()));
         }
         return new ProbeResult(checks);
     }
+
+    private static String one(Statement st, String sql) throws java.sql.SQLException {
+        try (ResultSet rs = st.executeQuery(sql)) {
+            rs.next();
+            return rs.getString(1);
+        }
+    }
+
+    private static ProbeResult.Check publication(Connection conn, Config c, List<String> tables, List<String> notOwned,
+                                                 boolean superuser) throws java.sql.SQLException {
+        String name = publicationName(c);
+        List<String> in = new ArrayList<>();
+        boolean exists;
+        try (PreparedStatement ps = conn.prepareStatement("SELECT schemaname || '.' || tablename FROM pg_publication_tables "
+                + "WHERE pubname = ?"); PreparedStatement ex = conn.prepareStatement("SELECT 1 FROM pg_publication WHERE pubname = ?")) {
+            ex.setString(1, name);
+            try (ResultSet rs = ex.executeQuery()) { exists = rs.next(); }
+            ps.setString(1, name);
+            try (ResultSet rs = ps.executeQuery()) { while (rs.next()) in.add(rs.getString(1)); }
+        }
+        if (exists) {
+            List<String> missing = tables.stream().filter(t -> !in.contains(t)).toList();
+            if (missing.isEmpty()) return new ProbeResult.Check("publication", true, name + " covers all tables");
+            boolean canAlter = superuser || notOwned.isEmpty();
+            return new ProbeResult.Check("publication", canAlter, name + " lacks " + missing
+                    + (canAlter ? "; the source adds them" : "; add them, or let a user who owns the tables do it"));
+        }
+        if (superuser || notOwned.isEmpty()) return new ProbeResult.Check("publication", true, name + " is created on first start");
+        return new ProbeResult.Check("publication", false, name + " does not exist and cannot be created: the user does not own "
+                + notOwned + " (CREATE PUBLICATION ... FOR TABLE needs ownership); create it beforehand");
+    }
+
+    private static ProbeResult.Check slot(Connection conn, Config c) throws java.sql.SQLException {
+        String name = c.sub("slot").string("name");
+        try (PreparedStatement ps = conn.prepareStatement("SELECT plugin, database, wal_status FROM pg_replication_slots "
+                + "WHERE slot_name = ?"); Statement st = conn.createStatement()) {
+            ps.setString(1, name);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    if (!"pgoutput".equals(rs.getString(1)) || !c.string("database").equals(rs.getString(2)))
+                        return new ProbeResult.Check("slot", false, name + " exists for plugin " + rs.getString(1)
+                                + " in database " + rs.getString(2) + ", not pgoutput in " + c.string("database"));
+                    if ("lost".equals(rs.getString(3)))
+                        return new ProbeResult.Check("slot", false, name + " was invalidated (wal_status lost): the pipeline "
+                                + "needs a new snapshot (SOURCE_LOST)");
+                    return new ProbeResult.Check("slot", true, name + " exists, wal_status " + rs.getString(3));
+                }
+            }
+            int free = Integer.parseInt(one(st, "SELECT current_setting('max_replication_slots')::int - count(*) FROM pg_replication_slots"));
+            return new ProbeResult.Check("slot", free > 0, free > 0 ? name + " is created on first start (" + free + " free)"
+                    : "no free replication slot (max_replication_slots)");
+        }
+    }
+
+    static String publicationName(Config c) { return c.string("publication", "arus_" + c.sub("slot").string("name")); }
+
+    @Override
+    public List<Monitor> monitors(Config c) { return List.of(new SlotMonitor(c)); }
 
     @Override public Schema outputSchema(Config c) { return PgCatalog.read(c); }
 
@@ -114,10 +207,13 @@ public final class PostgresCdcPlugin implements SourcePlugin {
         String slot = c.sub("slot").string("name");
         List<String> tables = c.strings("tables");
         Properties dbz = new Properties();
-        dbz.setProperty("publication.name", c.string("publication", "arus_" + slot));
+        dbz.setProperty("publication.name", publicationName(c));
         dbz.setProperty("publication.autocreate.mode", "filtered");   // only the listed tables; no superuser needed
         dbz.setProperty("decimal.handling.mode", "precise");
-        return PostgresIncrementalSource.<ArusRecord>builder()
+        // declared lengths of text columns in the event schema, so a changed varchar(n) is noticed (RecordConverter)
+        dbz.setProperty("column.propagate.source.type", ".*");
+        RecordConverter converter = new RecordConverter(ctx.schema(), listen, ID, ctx.schemaChange(), currentLsn(c));
+        PostgresIncrementalSource<ArusRecord> source = PostgresIncrementalSource.<ArusRecord>builder()
                 .hostname(c.string("hostname"))
                 .port(c.integer("port", 5432))
                 .database(c.string("database"))
@@ -131,7 +227,22 @@ public final class PostgresCdcPlugin implements SourcePlugin {
                 .skipSnapshotBackfill(true)
                 .startupOptions(ops.contains("snapshot") ? StartupOptions.initial() : StartupOptions.latest())
                 .debeziumProperties(dbz)
-                .deserializer(new RecordConverter(ctx.schema(), listen, ID))
+                .deserializer(converter)
                 .build();
+        return MeteredSource.wrap(source, converter);
+    }
+
+    /**
+     * WAL position now, after the catalog was read for the port schema: events below it may predate a column
+     * added since (see {@link RecordConverter}). -1 when it cannot be read: then no event counts as older.
+     */
+    private static long currentLsn(Config c) {
+        try (Connection conn = PgCatalog.connect(c); Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("SELECT pg_current_wal_lsn() - '0/0'")) {
+            rs.next();
+            return rs.getLong(1);
+        } catch (java.sql.SQLException e) {
+            return -1;
+        }
     }
 }

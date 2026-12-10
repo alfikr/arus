@@ -33,7 +33,7 @@ import org.apache.flink.api.connector.sink2.Sink;
  *   upsert_key: primary_key
  *   on_delete: delete                                # delete | soft_delete | ignore
  *   soft_delete_column: deleted_at                   # required for soft_delete
- *   schema_change: fail
+ *   schema_change: fail                              # fail | evolve | ignore
  *   batch_size: 500
  * </pre>
  */
@@ -60,8 +60,8 @@ public final class JdbcSinkPlugin implements SinkPlugin {
             p.add(Problem.error(path + ".soft_delete_column", "is required when on_delete is soft_delete"));
         if (!c.string("upsert_key", "primary_key").equals("primary_key"))
             p.add(Problem.error(path + ".upsert_key", "only primary_key is supported"));
-        if (!c.string("schema_change", "fail").equals("fail"))
-            p.add(Problem.error(path + ".schema_change", "only fail is supported yet (evolve and ignore: M1.4)"));
+        if (!Set.of("fail", "evolve", "ignore").contains(c.string("schema_change", "fail")))
+            p.add(Problem.error(path + ".schema_change", "must be fail, evolve or ignore"));
         if (c.integer("batch_size", 500) < 1) p.add(Problem.error(path + ".batch_size", "must be at least 1"));
         String pw = c.reference("password");
         if (pw != null && !pw.isEmpty() && !Secrets.isReference(pw))
@@ -70,14 +70,47 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         return p;
     }
 
+    /**
+     * Connection, and for each table in {@code table_mapping}: that it exists and that the user may write it (and,
+     * with {@code schema_change: evolve}, alter it). Privileges are read from the catalog on PostgreSQL; on MySQL
+     * only existence is checked.
+     */
     @Override
     public ProbeResult probe(Config c) {
         List<ProbeResult.Check> checks = new ArrayList<>();
         try (Connection conn = TargetCatalog.connect(c)) {
             checks.add(new ProbeResult.Check("connection", true, conn.getMetaData().getDatabaseProductName() + " "
                     + conn.getMetaData().getDatabaseProductVersion()));
+            Dialect d = Dialect.of(c.string("url"));
+            boolean evolve = c.string("schema_change", "fail").equals("evolve");
+            for (String target : c.stringMap("table_mapping").values()) {
+                TargetCatalog.Table t = TargetCatalog.read(conn, d, target);
+                if (t == null) {
+                    checks.add(new ProbeResult.Check("table " + target, false, "does not exist"));
+                    continue;
+                }
+                if (d != Dialect.POSTGRES) {
+                    checks.add(new ProbeResult.Check("table " + target, true, "exists"));
+                    continue;
+                }
+                List<String> missing = new ArrayList<>();
+                try (var ps = conn.prepareStatement("SELECT has_table_privilege(?::regclass, 'INSERT'), "
+                        + "has_table_privilege(?::regclass, 'UPDATE'), has_table_privilege(?::regclass, 'DELETE'), "
+                        + "pg_has_role((SELECT relowner FROM pg_class WHERE oid = ?::regclass), 'USAGE')")) {
+                    for (int i = 1; i <= 4; i++) ps.setString(i, target);
+                    try (var rs = ps.executeQuery()) {
+                        rs.next();
+                        if (!rs.getBoolean(1)) missing.add("INSERT");
+                        if (!rs.getBoolean(2)) missing.add("UPDATE");
+                        if (!rs.getBoolean(3) && !c.string("on_delete", "delete").equals("ignore")) missing.add("DELETE");
+                        if (evolve && !rs.getBoolean(4)) missing.add("ownership (ALTER TABLE for schema_change: evolve)");
+                    }
+                }
+                checks.add(new ProbeResult.Check("table " + target, missing.isEmpty(),
+                        missing.isEmpty() ? "writable" : "missing " + missing));
+            }
         } catch (SQLException e) {
-            checks.add(new ProbeResult.Check("connection", false, e.getMessage()));
+            checks.add(new ProbeResult.Check("connection", false, SqlErrors.describe(e)));
         }
         return new ProbeResult(checks);
     }
@@ -150,8 +183,13 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                 String tname = target(c, s.name());
                 TargetCatalog.Table t = TargetCatalog.read(conn, d, tname);
                 if (t == null) throw new IllegalStateException("target table " + tname + " does not exist");
-                List<String> cols = s.fields().stream().map(Schema.Field::name).toList();
-                List<String> ph = cols.stream().map(n -> d.placeholder(t.columns().get(n).dbType())).toList();
+                List<String> cols = new ArrayList<>(s.fields().stream().map(Schema.Field::name).toList());
+                List<String> ph = new ArrayList<>(cols.stream().map(n -> d.placeholder(t.columns().get(n).dbType())).toList());
+                if (onDelete.equals("soft_delete")) {
+                    // a row inserted again after a delete is alive again; NULL is a literal, nothing to bind
+                    cols.add(c.string("soft_delete_column"));
+                    ph.add("NULL");
+                }
                 String where = s.primaryKey().stream().map(k -> d.quote(k) + " = " + d.placeholder(t.columns().get(k).dbType()))
                         .collect(Collectors.joining(" AND "));
                 String table = d.table(tname);
@@ -172,5 +210,36 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         conn.put("username", c.reference("username"));
         conn.put("password", c.reference("password") == null ? "" : c.reference("password"));
         return new JdbcSink(conn, plans, c.integer("batch_size", 500), ctx.wireSchema(), ctx.decryptor());
+    }
+
+    @Override
+    public List<String> addColumns(Config c, Schema.Table table, List<String> columns) {
+        Dialect d = Dialect.of(c.string("url"));
+        String tname = target(c, table.name());
+        List<String> added = new ArrayList<>();
+        try (Connection conn = TargetCatalog.connect(c)) {
+            TargetCatalog.Table t = TargetCatalog.read(conn, d, tname);
+            if (t == null) throw new IllegalStateException("target table " + tname + " does not exist");
+            for (String name : columns) {
+                Schema.Field f = table.field(name);
+                if (f == null) throw new IllegalArgumentException(name + " is not a column of " + table.name());
+                TargetCatalog.Column col = t.columns().get(name);
+                if (col != null) {
+                    if (col.type() == null || !f.type().fitsInto(col.type()))
+                        throw new IllegalStateException(tname + "." + name + " exists as " + col.dbType() + ", which does not hold "
+                                + f.type());
+                    continue;
+                }
+                String type = d.ddlType(f.type());
+                if (type == null) throw new IllegalStateException(f.type() + " has no column type in " + d.name().toLowerCase());
+                try (var st = conn.createStatement()) {
+                    st.execute("ALTER TABLE " + d.table(tname) + " ADD COLUMN " + d.quote(name) + " " + type);
+                }
+                added.add(name);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("adding columns to " + tname + " failed: " + SqlErrors.describe(e));
+        }
+        return added;
     }
 }

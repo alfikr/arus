@@ -6,11 +6,14 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Binary form of a {@link Schema}, stored in serializer snapshots so a restore can check compatibility. */
-final class SchemaIO {
+/**
+ * Binary form of a {@link Schema}, stored in serializer snapshots and in sink committables, so a restore can check
+ * compatibility and read records written with an earlier schema.
+ */
+public final class SchemaIO {
     private SchemaIO() {}
 
-    static void write(Schema s, DataOutput out) throws IOException {
+    public static void write(Schema s, DataOutput out) throws IOException {
         out.writeInt(s.tables().size());
         for (Schema.Table t : s.tables()) {
             out.writeUTF(t.name());
@@ -30,7 +33,7 @@ final class SchemaIO {
         }
     }
 
-    static Schema read(DataInput in) throws IOException {
+    public static Schema read(DataInput in) throws IOException {
         int nt = in.readInt();
         List<Schema.Table> tables = new ArrayList<>(nt);
         for (int i = 0; i < nt; i++) {
@@ -70,6 +73,7 @@ final class SchemaIO {
         return switch (kind) {
             case DECIMAL -> LogicalType.decimal(p, sc);
             case TIME, TIMESTAMP, TIMESTAMP_LTZ -> LogicalType.temporal(kind, p);
+            case STRING -> LogicalType.string(p);
             default -> LogicalType.of(kind);
         };
     }

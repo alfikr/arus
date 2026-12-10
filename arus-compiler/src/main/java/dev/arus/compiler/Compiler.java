@@ -4,7 +4,10 @@ import dev.arus.spi.ArusRecord;
 import dev.arus.spi.ArusRecordTypeInfo;
 import dev.arus.spi.Config;
 import dev.arus.spi.ConnectorContext;
+import dev.arus.spi.Monitor;
+import dev.arus.spi.ProbeResult;
 import dev.arus.spi.Problem;
+import dev.arus.spi.SchemaChange;
 import dev.arus.spi.Schema;
 import dev.arus.spi.SinkPlugin;
 import dev.arus.spi.SourcePlugin;
@@ -51,6 +54,7 @@ public final class Compiler {
         private ProtectPlan protect;
         private final List<TransformNode> nodes = new ArrayList<>();
         private RecordDecryptor decryptor = RecordDecryptor.NONE;
+        private SchemaChange schemaChange = SchemaChange.FAIL;
         private int sourceParallelism, sinkParallelism;
 
         Compilation(PipelineDef def) { this.def = def; }
@@ -67,6 +71,39 @@ public final class Compiler {
 
         public PipelineDef definition() { return def; }
 
+        /** The sink's {@code schema_change}, which the source follows (spec §5.8). */
+        public SchemaChange schemaChange() { return schemaChange; }
+
+        /**
+         * Runs {@code probe} of the source and the sink (spec §5.7), keyed by node id. Needs only the connectors and
+         * their configs, so it also works for a pipeline that does not compile, e.g. because a target table is missing.
+         */
+        public Map<String, ProbeResult> probe() {
+            Map<String, ProbeResult> r = new java.util.LinkedHashMap<>();
+            if (source != null && sourceConfig != null) r.put(def.source().id(), source.plugin().probe(sourceConfig));
+            if (sink != null && sinkConfig != null) r.put(def.sink().id(), sink.plugin().probe(sinkConfig));
+            return r;
+        }
+
+        /** The source's monitors (spec §5.7 "Monitor"), to run outside the job; the caller closes them. */
+        public List<Monitor> monitors() {
+            return source == null || sourceConfig == null ? List.of() : source.plugin().monitors(sourceConfig);
+        }
+
+        /**
+         * {@code schema_change: evolve}: adds the columns of a source table that reach the sink (after protection and
+         * the transform nodes) to the target. Columns a node drops are not added.
+         *
+         * @return the columns added
+         */
+        public List<String> addColumns(String table, List<String> columns) {
+            if (sinkSchema == null || sinkSchema.table(table) == null)
+                throw new IllegalStateException("the sink does not write table " + table);
+            Schema.Table t = sinkSchema.table(table);
+            List<String> present = columns.stream().filter(n -> t.field(n) != null).toList();
+            return present.isEmpty() ? List.of() : ((SinkPlugin) sink.plugin()).addColumns(sinkConfig, t, present);
+        }
+
         /** Adds the pipeline to {@code env}. Operator UIDs are the node ids (spec §5.1). */
         public void build(StreamExecutionEnvironment env) {
             if (hasErrors()) throw new IllegalStateException("pipeline has errors: " + problems);
@@ -74,7 +111,7 @@ public final class Compiler {
             SourcePlugin sp = (SourcePlugin) source.plugin();
             SinkPlugin kp = (SinkPlugin) sink.plugin();
             DataStream<ArusRecord> records = env
-                    .fromSource(sp.createSource(new ConnectorContext(srcId, sourceConfig, sourceParallelism, sourceSchema)),
+                    .fromSource(sp.createSource(new ConnectorContext(srcId, sourceConfig, sourceParallelism, sourceSchema, schemaChange)),
                             WatermarkStrategy.noWatermarks(), srcId, new ArusRecordTypeInfo(sourceSchema))
                     .uid(srcId)
                     .setParallelism(sourceParallelism);
@@ -89,7 +126,8 @@ public final class Compiler {
                         .uid(n.id()).name(n.id())
                         .setParallelism(sourceParallelism);
             records.keyBy(new UpsertKeySelector(schema))
-                    .sinkTo(kp.createSink(new ConnectorContext(sinkId, sinkConfig, sinkParallelism, sinkSchema, schema, decryptor)))
+                    .sinkTo(kp.createSink(new ConnectorContext(sinkId, sinkConfig, sinkParallelism, sinkSchema, schema, decryptor,
+                            schemaChange)))
                     .uid(sinkId)
                     .name(sinkId)
                     .setParallelism(sinkParallelism);
@@ -240,6 +278,17 @@ public final class Compiler {
                 p.add(Problem.error("source", "source ordering is " + scope + "; replicating a change log needs "
                         + "order per primary key (spec §5.8)"));
         }
+        try {
+            c.schemaChange = SchemaChange.of(c.sinkConfig.string("schema_change", "fail"));
+        } catch (IllegalArgumentException e) {
+            p.add(Problem.error("sink.schema_change", e.getMessage()));
+        }
+        if (c.schemaChange != SchemaChange.FAIL && !"detect".equals(src.schemaChange()))
+            p.add(Problem.warning("sink.schema_change", c.source.descriptor().ref() + " does not detect schema changes, "
+                    + "so schema_change: " + c.schemaChange.name().toLowerCase() + " has no effect"));
+        if (c.schemaChange == SchemaChange.EVOLVE && !"add_column".equals(snk.schemaEvolution()))
+            p.add(Problem.error("sink.schema_change", c.sink.descriptor().ref() + " cannot add columns "
+                    + "(capability schema_evolution: " + snk.schemaEvolution() + "); use fail or ignore"));
         String onDelete = c.sinkConfig.string("on_delete", "delete");
         if (!ops.contains("delete") && onDelete.equals("delete"))
             p.add(Problem.warning("source.operations", "the source does not listen to delete while the sink uses "

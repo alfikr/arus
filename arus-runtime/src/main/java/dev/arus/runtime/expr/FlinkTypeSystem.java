@@ -14,10 +14,21 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
 final class FlinkTypeSystem extends RelDataTypeSystemImpl {
     static final FlinkTypeSystem INSTANCE = new FlinkTypeSystem();
     static final int MAX = 38, MIN_ADJUSTED_SCALE = 6;
+    /** Flink's STRING is VARCHAR(Integer.MAX_VALUE), and a VARCHAR without length is STRING. */
+    static final int MAX_LENGTH = Integer.MAX_VALUE;
+
+    @Override
+    public int getDefaultPrecision(SqlTypeName t) {
+        return switch (t) {
+            case VARCHAR, VARBINARY -> MAX_LENGTH;
+            default -> super.getDefaultPrecision(t);
+        };
+    }
 
     @Override
     public int getMaxPrecision(SqlTypeName t) {
         return switch (t) {
+            case CHAR, VARCHAR, BINARY, VARBINARY -> MAX_LENGTH;
             case DECIMAL -> MAX;
             case TIMESTAMP, TIMESTAMP_WITH_LOCAL_TIME_ZONE, TIME -> 9;
             default -> super.getMaxPrecision(t);

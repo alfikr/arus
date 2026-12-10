@@ -36,7 +36,8 @@ final class TargetCatalog {
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     String name = rs.getString(1), type = rs.getString(2).toLowerCase();
-                    LogicalType lt = d.map(type, intOrNull(rs, 4), intOrNull(rs, 5), intOrNull(rs, 6), rs.getString(7).toLowerCase());
+                    LogicalType lt = d.map(type, intOrNull(rs, 4), intOrNull(rs, 5), intOrNull(rs, 6), rs.getString(7).toLowerCase(),
+                            intOrNull(rs, 8));
                     if (lt == null) unsupported.add(name + " (" + type + ")");
                     cols.put(name, new Column(name, lt, type, "YES".equals(rs.getString(3))));
                 }

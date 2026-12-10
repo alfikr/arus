@@ -67,8 +67,11 @@ public final class TransformFunction extends RichFlatMapFunction<ArusRecord, Aru
                         r.eventTime(), r.position(), r.committedAt(), r.snapshot()));
             return;
         }
-        Object[] values = row(c, r.values());
-        Object[] before = r.before() == null ? null : row(c, r.before());
+        // A delete needs only its key, which a map cannot change; its other columns may be NULL (PostgreSQL sends
+        // the key alone), so computing them would only produce errors. The before image is computed, but its
+        // errors are not counted again.
+        Object[] values = row(c, r.values(), r.op() != ArusRecord.Op.DELETE, true);
+        Object[] before = r.before() == null ? null : row(c, r.before(), r.op() != ArusRecord.Op.DELETE, false);
         out.collect(new ArusRecord(r.table(), r.op(), values, before, r.recordId(), r.eventTime(), r.position(),
                 r.committedAt(), r.snapshot()));
     }
@@ -82,17 +85,18 @@ public final class TransformFunction extends RichFlatMapFunction<ArusRecord, Aru
         }
     }
 
-    private Object[] row(Compiled c, Object[] in) {
+    private Object[] row(Compiled c, Object[] in, boolean compute, boolean countErrors) {
         Object[] o = new Object[c.copy.length];
         for (int i = 0; i < o.length; i++) {
             if (c.copy[i] >= 0) {
                 o[i] = in[c.copy[i]];
                 continue;
             }
+            if (!compute) continue;
             try {
                 o[i] = c.exprs[i].eval(in);
             } catch (Expr.EvalError e) {
-                count(e);
+                if (countErrors) count(e);
             }
         }
         return o;

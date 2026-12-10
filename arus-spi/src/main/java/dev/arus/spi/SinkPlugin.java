@@ -9,4 +9,15 @@ public interface SinkPlugin extends ConnectorPlugin {
     List<Problem> acceptsSchema(Config config, Schema schema);
 
     Sink<ArusRecord> createSink(ConnectorContext ctx);
+
+    /**
+     * {@code schema_change: evolve} (spec §5.8): adds {@code columns} of {@code table}, a table of the sink's input
+     * schema, to the target as nullable columns. Columns that already exist with a type the values fit are left
+     * alone, so a repeated call does nothing. Only for sinks with capability {@code schema_evolution: add_column}.
+     *
+     * @return the columns actually added
+     */
+    default List<String> addColumns(Config config, Schema.Table table, List<String> columns) {
+        throw new UnsupportedOperationException(id() + " cannot add columns");
+    }
 }

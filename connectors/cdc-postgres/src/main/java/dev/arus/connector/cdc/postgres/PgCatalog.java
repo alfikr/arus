@@ -40,13 +40,14 @@ final class PgCatalog {
             }
             try (PreparedStatement ps = conn.prepareStatement(
                     "SELECT table_schema || '.' || table_name, column_name, udt_name, is_nullable, numeric_precision, "
-                            + "numeric_scale, datetime_precision FROM information_schema.columns "
+                            + "numeric_scale, datetime_precision, character_maximum_length FROM information_schema.columns "
                             + "WHERE table_schema || '.' || table_name = ANY(?) ORDER BY ordinal_position")) {
                 ps.setArray(1, conn.createArrayOf("text", tables.toArray()));
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
                         String table = rs.getString(1), col = rs.getString(2), udt = rs.getString(3);
-                        LogicalType type = map(udt, (Integer) rs.getObject(5), (Integer) rs.getObject(6), (Integer) rs.getObject(7));
+                        LogicalType type = map(udt, (Integer) rs.getObject(5), (Integer) rs.getObject(6), (Integer) rs.getObject(7),
+                                (Integer) rs.getObject(8));
                         if (type == null) {
                             unsupported.add(table + "." + col + " (" + udt + ")");
                             continue;
@@ -80,7 +81,7 @@ final class PgCatalog {
     }
 
     /** null = not supported (yet); lossy mappings are never made silently. */
-    static LogicalType map(String udt, Integer precision, Integer scale, Integer dtPrecision) {
+    static LogicalType map(String udt, Integer precision, Integer scale, Integer dtPrecision, Integer length) {
         return switch (udt) {
             case "bool" -> LogicalType.of(Kind.BOOLEAN);
             case "int2", "int4" -> LogicalType.of(Kind.INT);
@@ -88,7 +89,10 @@ final class PgCatalog {
             case "float4" -> LogicalType.of(Kind.FLOAT);
             case "float8" -> LogicalType.of(Kind.DOUBLE);
             case "numeric" -> precision == null ? null : LogicalType.decimal(precision, scale == null ? 0 : scale);
-            case "text", "varchar", "bpchar", "uuid", "name", "citext" -> LogicalType.of(Kind.STRING);
+            case "varchar", "bpchar" -> LogicalType.string(length == null ? -1 : length);   // varchar(n): at most n characters
+            case "uuid" -> LogicalType.string(36);
+            case "name" -> LogicalType.string(63);
+            case "text", "citext" -> LogicalType.of(Kind.STRING);
             case "json", "jsonb" -> LogicalType.of(Kind.JSON);
             case "bytea" -> LogicalType.of(Kind.BYTES);
             case "date" -> LogicalType.of(Kind.DATE);

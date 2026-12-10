@@ -10,12 +10,18 @@ package dev.arus.spi;
  * the records that actually flow: for sinks the records still hold ciphertext in the fields of {@code decrypt}, and
  * {@link #decryptor()} turns one into the other. A sink that keeps records in state serializes them with
  * {@code wireSchema}.
+ *
+ * {@code schemaChange} tells a source how to react to a schema change of a table it reads (spec §5.8).
  */
 public record ConnectorContext(String nodeId, Config config, int parallelism, Schema schema, Schema wireSchema,
-                               RecordDecryptor decryptor) {
+                               RecordDecryptor decryptor, SchemaChange schemaChange) {
 
     public ConnectorContext(String nodeId, Config config, int parallelism, Schema schema) {
-        this(nodeId, config, parallelism, schema, schema, RecordDecryptor.NONE);
+        this(nodeId, config, parallelism, schema, schema, RecordDecryptor.NONE, SchemaChange.FAIL);
+    }
+
+    public ConnectorContext(String nodeId, Config config, int parallelism, Schema schema, SchemaChange schemaChange) {
+        this(nodeId, config, parallelism, schema, schema, RecordDecryptor.NONE, schemaChange);
     }
 
     /** UID for an operator a plugin adds internally: {@code <node_id>/<suffix>}. */

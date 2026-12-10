@@ -30,7 +30,7 @@ enum Dialect {
         }
 
         @Override
-        LogicalType map(String type, Integer precision, Integer scale, Integer dtPrecision, String columnType) {
+        LogicalType map(String type, Integer precision, Integer scale, Integer dtPrecision, String columnType, Integer length) {
             return switch (type) {
                 case "bool" -> LogicalType.of(Kind.BOOLEAN);
                 case "int2", "int4" -> LogicalType.of(Kind.INT);
@@ -38,7 +38,10 @@ enum Dialect {
                 case "float4" -> LogicalType.of(Kind.FLOAT);
                 case "float8" -> LogicalType.of(Kind.DOUBLE);
                 case "numeric" -> precision == null ? LogicalType.decimal(1000, 500) : LogicalType.decimal(precision, scale == null ? 0 : scale);
-                case "text", "varchar", "bpchar", "uuid", "name", "citext" -> LogicalType.of(Kind.STRING);
+                case "varchar", "bpchar" -> LogicalType.string(length == null ? -1 : length);
+                case "uuid" -> LogicalType.string(36);
+                case "name" -> LogicalType.string(63);
+                case "text", "citext" -> LogicalType.of(Kind.STRING);
                 case "json", "jsonb" -> LogicalType.of(Kind.JSON);
                 case "bytea" -> LogicalType.of(Kind.BYTES);
                 case "date" -> LogicalType.of(Kind.DATE);
@@ -49,9 +52,28 @@ enum Dialect {
             };
         }
 
+        @Override
+        String ddlType(LogicalType t) {
+            return switch (t.kind()) {
+                case BOOLEAN -> "boolean";
+                case INT -> "integer";
+                case BIGINT -> "bigint";
+                case FLOAT -> "real";
+                case DOUBLE -> "double precision";
+                case DECIMAL -> "numeric(" + t.precision() + ", " + t.scale() + ")";
+                case STRING -> t.bounded() ? "varchar(" + t.precision() + ")" : "text";
+                case JSON -> "jsonb";
+                case BYTES -> "bytea";
+                case DATE -> "date";
+                case TIME -> t.precision() <= 6 ? "time(" + t.precision() + ")" : null;
+                case TIMESTAMP -> t.precision() <= 6 ? "timestamp(" + t.precision() + ")" : null;
+                case TIMESTAMP_LTZ -> t.precision() <= 6 ? "timestamptz(" + t.precision() + ")" : null;
+            };
+        }
+
         @Override String columnsQuery() {
-            return "SELECT column_name, udt_name, is_nullable, numeric_precision, numeric_scale, datetime_precision, data_type "
-                    + "FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position";
+            return "SELECT column_name, udt_name, is_nullable, numeric_precision, numeric_scale, datetime_precision, data_type, "
+                    + "character_maximum_length FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position";
         }
 
         @Override String keyQuery() {
@@ -78,7 +100,7 @@ enum Dialect {
         @Override String placeholder(String targetType) { return "?"; }
 
         @Override
-        LogicalType map(String type, Integer precision, Integer scale, Integer dtPrecision, String columnType) {
+        LogicalType map(String type, Integer precision, Integer scale, Integer dtPrecision, String columnType, Integer length) {
             return switch (type) {
                 case "tinyint" -> columnType.startsWith("tinyint(1)") ? LogicalType.of(Kind.BOOLEAN) : LogicalType.of(Kind.INT);
                 case "bit" -> columnType.equals("bit(1)") ? LogicalType.of(Kind.BOOLEAN) : null;
@@ -87,7 +109,12 @@ enum Dialect {
                 case "float" -> LogicalType.of(Kind.FLOAT);
                 case "double" -> LogicalType.of(Kind.DOUBLE);
                 case "decimal" -> LogicalType.decimal(precision, scale == null ? 0 : scale);
-                case "char", "varchar", "tinytext", "text", "mediumtext", "longtext" -> LogicalType.of(Kind.STRING);
+                case "char", "varchar" -> LogicalType.string(length == null ? -1 : length);   // length in characters
+                // text types are sized in bytes; utf8mb4 needs up to 4 per character
+                case "tinytext" -> LogicalType.string(63);
+                case "text" -> LogicalType.string(16383);
+                // 16 MiB and more: above max_record_bytes, so no record that reaches the sink is too long
+                case "mediumtext", "longtext" -> LogicalType.of(Kind.STRING);
                 case "json" -> LogicalType.of(Kind.JSON);
                 case "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob" -> LogicalType.of(Kind.BYTES);
                 case "date" -> LogicalType.of(Kind.DATE);
@@ -98,9 +125,28 @@ enum Dialect {
             };
         }
 
+        @Override
+        String ddlType(LogicalType t) {
+            return switch (t.kind()) {
+                case BOOLEAN -> "tinyint(1)";
+                case INT -> "int";
+                case BIGINT -> "bigint";
+                case FLOAT -> "float";
+                case DOUBLE -> "double";
+                case DECIMAL -> t.precision() <= 65 && t.scale() <= 30 ? "decimal(" + t.precision() + ", " + t.scale() + ")" : null;
+                case STRING -> t.bounded() && t.precision() <= 16383 ? "varchar(" + t.precision() + ")" : "longtext";
+                case JSON -> "json";
+                case BYTES -> "longblob";
+                case DATE -> "date";
+                case TIME -> t.precision() <= 6 ? "time(" + t.precision() + ")" : null;
+                case TIMESTAMP -> t.precision() <= 6 ? "datetime(" + t.precision() + ")" : null;
+                case TIMESTAMP_LTZ -> t.precision() <= 6 ? "timestamp(" + t.precision() + ") NULL" : null;
+            };
+        }
+
         @Override String columnsQuery() {
-            return "SELECT column_name, data_type, is_nullable, numeric_precision, numeric_scale, datetime_precision, column_type "
-                    + "FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position";
+            return "SELECT column_name, data_type, is_nullable, numeric_precision, numeric_scale, datetime_precision, column_type, "
+                    + "character_maximum_length FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position";
         }
 
         @Override String keyQuery() {
@@ -116,7 +162,10 @@ enum Dialect {
     abstract String placeholder(String targetType);
 
     /** Target column → logical type; null = not supported. */
-    abstract LogicalType map(String type, Integer precision, Integer scale, Integer dtPrecision, String columnType);
+    abstract LogicalType map(String type, Integer precision, Integer scale, Integer dtPrecision, String columnType, Integer length);
+
+    /** Column type for a new column holding values of {@code t} without loss; null when there is none. */
+    abstract String ddlType(LogicalType t);
 
     abstract String columnsQuery();
 

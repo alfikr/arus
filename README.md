@@ -9,7 +9,7 @@ Record mengalir dari source lewat `protect` (field sensitif dienkripsi), validas
 - Spesifikasi: [docs/arus-spec.md](docs/arus-spec.md)
 - Riwayat: [docs/archive/gde-spec-v1.md](docs/archive/gde-spec-v1.md) (Generic Decision Engine, konsep pendahulu)
 
-Status pembangunan: [docs/roadmap.md](docs/roadmap.md). M1.1 sampai M1.3 sudah jalan: replikasi PostgreSQL → PostgreSQL/MySQL lewat CLI, perlindungan field sensitif (`protect` di source, `decrypt` di sink), dan node `filter`, `map`, `schema_cast` dengan ekspresi SQL yang hasilnya sama dengan Flink SQL.
+Status pembangunan: [docs/roadmap.md](docs/roadmap.md). M1.1 sampai M1.4 sudah jalan: replikasi PostgreSQL → PostgreSQL/MySQL lewat CLI, perlindungan field sensitif (`protect` di source, `decrypt` di sink), node `filter`, `map`, `schema_cast` dengan ekspresi SQL yang hasilnya sama dengan Flink SQL, dan operasional replikasi: `schema_change` (`fail`/`evolve`/`ignore`), `on_delete`, metrik Prometheus, `probe`, dan monitor replication slot.
 
 ```yaml
 nodes:
@@ -23,7 +23,9 @@ mvn -B -DskipTests install
 java -jar arus-cli/target/arus.jar plugins
 java -jar arus-cli/target/arus.jar keygen > pii-key.json      # kunci untuk protect.key: ${file:pii-key.json}
 java -jar arus-cli/target/arus.jar validate pipeline.yaml [--catalog catalog.yaml]
-java -jar arus-cli/target/arus.jar run pipeline.yaml --checkpoints chk/ [--restore latest] [--parallelism N]
+java -jar arus-cli/target/arus.jar probe pipeline.yaml        # koneksi, hak akses, wal_level, slot, publication
+java -jar arus-cli/target/arus.jar monitor pipeline.yaml      # lag dan status replication slot, juga saat job mati
+java -jar arus-cli/target/arus.jar run pipeline.yaml --checkpoints chk/ [--restore latest] [--parallelism N] [--metrics-port 9249]
 testkit/e2e.sh   # uji end-to-end: database lewat docker compose, kill -9, restore, rescale
 ```
 
