@@ -20,6 +20,8 @@ import java.util.Set;
 import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.cdc.connectors.base.options.StartupOptions;
 import org.apache.flink.cdc.connectors.postgres.source.PostgresSourceBuilder.PostgresIncrementalSource;
+import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConfigFactory;
+import org.apache.flink.cdc.connectors.postgres.source.offset.PostgresOffsetFactory;
 
 /**
  * {@code arus.cdc-postgres}: PostgreSQL logical replication (pgoutput) through Flink CDC's incremental source.
@@ -213,22 +215,24 @@ public final class PostgresCdcPlugin implements SourcePlugin {
         // declared lengths of text columns in the event schema, so a changed varchar(n) is noticed (RecordConverter)
         dbz.setProperty("column.propagate.source.type", ".*");
         RecordConverter converter = new RecordConverter(ctx.schema(), listen, ID, ctx.schemaChange(), currentLsn(c));
-        PostgresIncrementalSource<ArusRecord> source = PostgresIncrementalSource.<ArusRecord>builder()
-                .hostname(c.string("hostname"))
-                .port(c.integer("port", 5432))
-                .database(c.string("database"))
-                .schemaList(tables.stream().map(t -> t.substring(0, t.indexOf('.'))).distinct().toArray(String[]::new))
-                .tableList(tables.toArray(String[]::new))
-                .username(c.string("username"))
-                .password(c.string("password", ""))
-                .slotName(slot)
-                .decodingPluginName("pgoutput")
-                .splitSize(c.integer("chunk_size", 8096))
-                .skipSnapshotBackfill(true)
-                .startupOptions(ops.contains("snapshot") ? StartupOptions.initial() : StartupOptions.latest())
-                .debeziumProperties(dbz)
-                .deserializer(converter)
-                .build();
+        // what PostgresSourceBuilder does, with ReplayingDialect in place of PostgresDialect: no change is dropped by
+        // the snapshot filter of the stream reader (defect M1.4 no. 1)
+        PostgresSourceConfigFactory f = new PostgresSourceConfigFactory();
+        f.hostname(c.string("hostname"));
+        f.port(c.integer("port", 5432));
+        f.database(c.string("database"));
+        f.schemaList(tables.stream().map(t -> t.substring(0, t.indexOf('.'))).distinct().toArray(String[]::new));
+        f.tableList(tables.toArray(String[]::new));
+        f.username(c.string("username"));
+        f.password(c.string("password", ""));
+        f.slotName(slot);
+        f.decodingPluginName("pgoutput");
+        f.splitSize(c.integer("chunk_size", 8096));
+        f.skipSnapshotBackfill(true);
+        f.startupOptions(ops.contains("snapshot") ? StartupOptions.initial() : StartupOptions.latest());
+        f.debeziumProperties(dbz);
+        PostgresIncrementalSource<ArusRecord> source = new PostgresIncrementalSource<>(f, converter, new PostgresOffsetFactory(),
+                new ReplayingDialect(f.create(0)));
         return MeteredSource.wrap(source, converter);
     }
 

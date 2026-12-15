@@ -18,7 +18,8 @@ import java.util.stream.Stream;
  * What {@code arus.testkit-capture} received: one file per writer instance (subtask and attempt), and the line up to
  * which each file is covered by a completed checkpoint. The checks are those of spec §5.7 "Uji kesesuaian":
  * <ul>
- *   <li>{@link #finalState()}: the rows the records add up to, to compare with the source (nothing lost);</li>
+ *   <li>{@link #finalState()}: the rows the records add up to, for a sink that commits on checkpoints, to compare
+ *       with the source (nothing lost);</li>
  *   <li>{@link #duplicates()}: a change delivered again although a completed checkpoint already covered it, i.e. a
  *       duplicate outside the replay window, or twice within one attempt;</li>
  *   <li>{@link #unstableReplays()}: a change replayed after a restore with another record id or other values;</li>
@@ -92,19 +93,33 @@ public final class CaptureLog {
     boolean isCommitted(Line l) { return l.seq() <= committed.getOrDefault(l.file(), 0L); }
 
     /**
-     * table → key → row after applying every record in the order received: attempts in the order they started,
-     * records of one attempt in file order. Keys are partitioned to one subtask, so the order of one key is that of
-     * its file.
+     * table → key → row as a sink that commits on checkpoints ends up with: attempts in the order they started,
+     * records of one attempt in file order. Of an attempt that a later attempt of the same subtask replaced (a restore),
+     * only the records up to its last completed checkpoint count; what it received after that is replayed by the
+     * restored source or, if the source no longer has it (a row deleted meanwhile), must not reach the target. The
+     * latest attempt of each subtask counts in full: it is running, and its checkpoints follow. Keys are partitioned
+     * to one subtask, so the order of one key is that of its files.
      */
     public Map<String, Map<List<String>, Map<String, String>>> finalState() {
         Map<String, Map<List<String>, Map<String, String>>> state = new LinkedHashMap<>();
-        for (List<Line> ls : lines.values())
-            for (Line l : ls) {
+        Map<String, String> latest = new HashMap<>();   // subtask → its latest file; files are in start order
+        for (String f : files) latest.put(subtask(f), f);
+        for (var e : lines.entrySet()) {
+            boolean replaced = !e.getKey().equals(latest.get(subtask(e.getKey())));
+            for (Line l : e.getValue()) {
+                if (replaced && !isCommitted(l)) break;
                 Map<List<String>, Map<String, String>> t = state.computeIfAbsent(l.table(), k -> new LinkedHashMap<>());
                 if (l.op() == 'd') t.remove(l.key());
                 else t.put(l.key(), l.row());
             }
+        }
         return state;
+    }
+
+    /** {@code <start millis>-<subtask>-<random>.jsonl} → subtask. */
+    private static String subtask(String file) {
+        String[] p = file.split("-");
+        return p.length > 1 ? p[1] : file;
     }
 
     private static String change(Line l) { return l.table() + "@" + l.pos(); }

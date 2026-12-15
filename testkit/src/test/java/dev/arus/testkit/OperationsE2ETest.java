@@ -328,12 +328,11 @@ class OperationsE2ETest {
      * which lies before the chunk's watermark. If the stream filter compared that position with the chunk, it would
      * drop the event and the target would keep the old value.
      *
-     * Known defect, confirmed in M1.4 (docs/roadmap.md): Flink CDC 3.4 does exactly that. Runs with
-     * {@code -De2e.knownDefects=true}, and passes once the defect is fixed.
+     * Flink CDC 3.4 does exactly that (defect M1.4 no. 1, docs/roadmap.md); the source bypasses that filter since M1.5
+     * ({@code ReplayingDialect}).
      */
     @Test
     void longTransactionAcrossAChunkRead() throws Exception {
-        assumeTrue(Boolean.getBoolean("e2e.knownDefects"), "known defect of the snapshot (roadmap M1.4); -De2e.knownDefects=true");
         int n = 60_000;
         sql("ops_src", "CREATE TABLE public.ledger (id bigint PRIMARY KEY, amount int NOT NULL)",
                 "INSERT INTO ledger SELECT g, 1 FROM generate_series(1, " + n + ") g");

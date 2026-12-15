@@ -1,7 +1,5 @@
 package dev.arus.testkit.plugins;
 
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
-
 import dev.arus.testkit.conformance.SourceConformance;
 import dev.arus.testkit.conformance.SourceFixture;
 import java.nio.file.Path;
@@ -12,7 +10,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicReference;
-import org.junit.jupiter.api.Test;
 
 /**
  * The test kit's source conformance tests (spec §5.7) on {@code arus.cdc-postgres}, the way a third-party plugin
@@ -22,18 +19,6 @@ import org.junit.jupiter.api.Test;
  */
 class CdcPostgresConformanceTest extends SourceConformance {
     @Override protected SourceFixture fixture() { return new Fixture(); }
-
-    /**
-     * Known defect, confirmed in M1.4 and M1.5 (docs/roadmap.md): Flink CDC 3.4 drops a change whose transaction
-     * commits after the snapshot read its row's chunk, and the workload's two-statement deletes hit it. Runs with
-     * {@code -De2e.knownDefects=true}, and passes once the defect is fixed.
-     */
-    @Test
-    @Override
-    protected void killAndRestoreLosesNothing() throws Exception {
-        assumeTrue(Boolean.getBoolean("e2e.knownDefects"), "known defect of the snapshot (roadmap M1.4); -De2e.knownDefects=true");
-        super.killAndRestoreLosesNothing();
-    }
 
     static final class Fixture implements SourceFixture {
         static final String DB = "conf_src", SLOT = "arus_conf_cdc";
