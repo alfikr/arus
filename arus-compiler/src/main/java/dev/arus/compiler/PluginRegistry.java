@@ -48,6 +48,9 @@ public final class PluginRegistry {
             if (!d.id().equals(p.id()))
                 throw new IllegalStateException("plugin class " + p.getClass().getName() + " says id " + p.id()
                         + " but its descriptor says " + d.id());
+            compatible(d, "spi", d.spi(), dev.arus.spi.Spi.VERSION);
+            String flink = org.apache.flink.runtime.util.EnvironmentInformation.getVersion();
+            if (flink != null && !flink.startsWith("<")) compatible(d, "flink", d.flink(), flink);
             String prev = ids.put(d.id(), d.version());
             if (prev != null)
                 throw new IllegalStateException("plugin " + d.id() + " installed twice (" + prev + " and "
@@ -55,6 +58,13 @@ public final class PluginRegistry {
             byRef.put(d.ref(), new Installed(d, p));
         }
         return new PluginRegistry(byRef);
+    }
+
+    /** An engine upgrade can leave an installed plugin behind; it is refused rather than loaded into a job. */
+    private static void compatible(Descriptor d, String what, String range, String version) {
+        if (range != null && !VersionRange.parse(range).contains(version))
+            throw new IllegalStateException("plugin " + d.ref() + " supports " + what + " " + range + ", this engine has "
+                    + version);
     }
 
     public Installed find(String ref) { return byRef.get(ref); }

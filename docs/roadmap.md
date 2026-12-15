@@ -35,7 +35,7 @@ Butir terakhir, **restore dengan parallelism berubah** dan **sink yang aman dipu
 | **M1.2 perlindungan field** | Perlindungan field (§5.10) di pembungkus source dan sink; `derive`; mode `redact` | selesai |
 | **M1.3 ekspresi dan transform** | Evaluator ekspresi (Calcite → bytecode, subset SQL setara Flink SQL); node `filter`, `map`, `schema_cast`; pemeriksaan field terlindungi di ekspresi; `derive` memakai evaluator | selesai |
 | **M1.4 operasional replikasi** | `schema_change` (`fail`/`evolve`/`ignore`), `on_delete`, metrik replikasi lewat Prometheus, `probe`, monitor slot, panjang string di tipe logis | selesai, dengan satu defect terkonfirmasi (transaksi panjang, lihat temuan) |
-| M1.5 | Test kit sebagai alat untuk plugin pihak ketiga (cek shading, uji kesesuaian), CLI `deploy` ke cluster Flink | |
+| **M1.5 test kit dan deploy** | Test kit sebagai alat untuk plugin pihak ketiga (cek shading, uji kesesuaian), CLI `deploy` ke cluster Flink | berjalan: `deploy`/`stop`/`status`, cek JAR plugin, dan uji kesesuaian hijau; kill/restore `cdc-postgres` hanya dengan `-De2e.knownDefects=true` (defect M1.4 no. 1) |
 
 ### M1.1: hasil dan temuan
 
@@ -198,7 +198,7 @@ Deserializer Flink CDC tidak punya `open()`, jadi tidak pernah menerima metric g
 
 Temuan:
 
-1. **Defect terkonfirmasi: perubahan dari transaksi panjang yang melintasi pembacaan chunk hilang.** Uji `longTransactionAcrossAChunkRead`: transaksi mengubah baris sebelum chunk-nya dibaca snapshot, lalu commit sesudahnya. Snapshot membaca nilai lama (perubahan belum terlihat). Posisi event perubahan adalah LSN perubahan, yang lebih kecil dari high watermark chunk, sehingga filter stream Flink CDC 3.4 membuangnya. Target menyimpan nilai lama selamanya (1, padahal sumber 42). Perbaikannya ada di Flink CDC: posisi pembanding harus LSN commit transaksi, atau low watermark chunk harus memperhitungkan transaksi yang sedang berjalan. Uji ini dijalankan dengan `-De2e.knownDefects=true` dan akan lulus begitu defect diperbaiki. Sampai saat itu, snapshot awal aman hanya bila tidak ada transaksi tulis yang lebih panjang dari pembacaan satu chunk.
+1. **Defect terkonfirmasi: perubahan dari transaksi panjang yang melintasi pembacaan chunk hilang.** Uji `longTransactionAcrossAChunkRead`: transaksi mengubah baris sebelum chunk-nya dibaca snapshot, lalu commit sesudahnya. Snapshot membaca nilai lama (perubahan belum terlihat). Posisi event perubahan adalah LSN perubahan, yang lebih kecil dari high watermark chunk, sehingga filter stream Flink CDC 3.4 membuangnya. Target menyimpan nilai lama selamanya (1, padahal sumber 42). Perbaikannya ada di Flink CDC: posisi pembanding harus LSN commit transaksi, atau low watermark chunk harus memperhitungkan transaksi yang sedang berjalan. Uji ini dijalankan dengan `-De2e.knownDefects=true` dan akan lulus begitu defect diperbaiki. Sampai saat itu, perubahan bisa hilang selama snapshot awal setiap kali sebuah transaksi tulis multi-statement melintasi pembacaan chunk barisnya; transaksi pendek pun kena, peluangnya saja yang lebih kecil (temuan M1.5 no. 1).
 2. **`map` tidak menghitung kolom turunan untuk delete.** Delete dari PostgreSQL hanya membawa key, sehingga ekspresi atas kolom lain menghasilkan error palsu. Kolom turunan pada delete kini NULL; key tidak bisa diubah `map`. Error pada before image tidak dihitung dua kali.
 3. **Slot uji habis.** Batas `max_replication_slots` 8 di compose terlampaui oleh slot sisa uji. Batasnya dinaikkan menjadi 24, dan setiap kelas uji membuang slotnya sesudah selesai.
 4. Flink 1.20 mendaftarkan ulang `pendingCommittables` di committer sink pada setiap checkpoint dan memperingatkan duplikatnya. Logger itu diturunkan ke ERROR di CLI.
@@ -209,6 +209,25 @@ Batas yang disengaja:
 - Deteksi drop kolom bergantung pada adanya event untuk tabel itu. Monitor dan peringatan editor untuk kolom baru yang belum ditinjau (`unreviewed`, §5.10) datang di M4. Sampai saat itu kolom baru di bawah `evolve` mengalir tanpa perlindungan kecuali katalog sudah menandainya.
 - Dengan `schema_change: evolve`, CLI yang mengompilasi ulang dan me-restore. Di cluster Flink tugas itu milik control plane (M4) atau `deploy` (M1.5).
 - `arus_sink_rejected_total` menghitung satu baris per transaksi yang gagal (baris yang ditolak database). Baris lain di transaksi itu tidak ditolak, hanya di-rollback. Job tetap gagal dan mengulang. Belum ada dead-letter, dan spec tidak memintanya.
+
+### M1.5: hasil dan temuan
+
+Plugin tidak lagi ikut di jar CLI. `arus plugin check` memeriksa JAR (semua kelas di paket plugin atau di bawah `arus.shaded.<id>`, descriptor, service, rentang versi SPI dan Flink), `arus plugin install` memasangnya ke direktori plugin, dan setiap pipeline memuat plugin-nya dalam satu classloader child-first per job. `plugin-parent` adalah template Maven untuk shading. `arus deploy` mengirim job ke cluster Flink dengan `arus-job.jar` dan JAR plugin sebagai user JAR; deploy versi baru menghentikan versi lama dengan savepoint lalu mulai dari savepoint itu.
+
+Uji:
+
+- `DeployE2ETest` (cluster Flink 1.20 di compose, profil `cluster`): deploy v1, snapshot dan perubahan, upgrade ke v2 lewat savepoint dengan parallelism sink 1 → 2 sambil perubahan terus masuk, `status`, `stop`. Target sama dengan sumber (23.496 order). Hijau bersama seluruh `e2e.sh`.
+- Uji kesesuaian (`testkit/src/main/.../conformance`): kelas dasar `SourceConformance` dan `SinkConformance` yang diturunkan oleh uji plugin, dengan plugin `arus.testkit-capture` dan `arus.testkit-generate` sebagai lawan. Plugin bawaan memakainya di `testkit/src/test/.../plugins`, dengan role database tersendiri yang password-nya unik supaya cek kebocoran secret bermakna.
+  - `jdbc` ke PostgreSQL dan MySQL: hijau (validate, probe, kill -9 lalu restore dengan parallelism 2 → 3, target persis seperti yang dibangkitkan).
+  - `cdc-postgres`: validate dan probe hijau. Kill -9 lalu restore merah (lihat no. 1), sehingga dijalankan hanya dengan `-De2e.knownDefects=true`, seperti uji defect M1.4; uji ini akan lulus begitu defect diperbaiki.
+
+Temuan:
+
+1. **Defect M1.4 no. 1 juga mengenai transaksi pendek.** Workload uji kesesuaian menghapus baris `ledger` lalu baris `accounts`-nya dalam satu transaksi, beberapa milidetik saja. Dua dari dua run kehilangan 2 dan 5 delete `ledger`: snapshot membaca barisnya, event delete-nya terbuang. Yang hilang selalu statement pertama transaksi (yang punya jeda sampai commit), tidak pernah delete `accounts` tepat sebelum commit. Ini sesuai mekanisme defect M1.4, meski belum dibuktikan langsung dari WAL.
+2. **`arus stop` tanpa `--savepoints` gagal.** Endpoint stop Flink membaca `savepoint-dir` dari konfigurasi cluster, bukan dari job. `deploy` kini menyimpan direktori savepoint di parameter job `arus.savepoints`, dan `stop` membacanya lewat `/jobs/:id/config`.
+3. Secret di pipeline yang dijalankan di cluster di-resolve di task manager, jadi variabel lingkungannya harus ada di sana (`E2E_DB_PASSWORD` di compose). Container yang dibuat sebelum variabel itu ada menggagalkan committer JDBC; `e2e.sh` membuat ulang container lewat `compose up`.
+4. `TEXT` MySQL (65.535 byte) tidak menerima `STRING` tanpa batas; validate menolaknya dengan benar. Fixture memakai `LONGTEXT`.
+5. commons-lang3 disamakan ke 3.17 di parent POM (temuan M1.4 no. 5: `Range.of` dari commons-text milik Calcite).
 
 ## Struktur repo
 

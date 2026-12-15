@@ -14,6 +14,8 @@
   <description>Operators the engine owns: field protection now; inference, dispatch and merge later.</description>
 
   <dependencies>
+    <!-- commons-text from Calcite needs it; also in arus-job.jar, which loads child-first over Flink's 3.12 -->
+    <dependency><groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId></dependency>
     <dependency><groupId>dev.arus</groupId><artifactId>arus-spi</artifactId></dependency>
     <dependency><groupId>org.apache.flink</groupId><artifactId>flink-streaming-java</artifactId></dependency>
     <dependency><groupId>com.google.crypto.tink</groupId><artifactId>tink</artifactId></dependency>

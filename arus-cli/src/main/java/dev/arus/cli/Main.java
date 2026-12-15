@@ -2,7 +2,6 @@ package dev.arus.cli;
 
 import dev.arus.compiler.Compiler;
 import dev.arus.compiler.PipelineDef;
-import dev.arus.compiler.PluginRegistry;
 import dev.arus.compiler.SecretResolver;
 import dev.arus.spi.Monitor;
 import dev.arus.spi.PipelineStop;
@@ -27,7 +26,12 @@ import org.apache.flink.util.SerializedThrowable;
  * arus monitor &lt;pipeline.yaml&gt; [--catalog FILE]     one round of the source's monitors, e.g. slot lag (spec §5.6)
  * arus run &lt;pipeline.yaml&gt; [--catalog FILE] [--checkpoints DIR] [--restore PATH|latest] [--parallelism N]
  *          [--metrics-port N] [--monitor-interval SECONDS]
- * arus plugins
+ * arus deploy &lt;pipeline.yaml&gt; --flink URL --checkpoints URI ...   on a Flink cluster, see {@link Cluster}
+ * arus stop &lt;pipeline.yaml&gt; --flink URL
+ * arus status --flink URL
+ * arus plugins [--plugins DIR]
+ * arus plugin check &lt;jar&gt;                       may the JAR be installed (spec §5.7)
+ * arus plugin install &lt;jar&gt; [--plugins DIR]
  * arus keygen                  key secret for protect.key (spec §5.10), on stdout
  * </pre>
  * Exit codes: 0 ok, 1 invalid pipeline or failed job, 2 usage, 3 SCHEMA_CHANGED, 4 SOURCE_LOST; {@code monitor}
@@ -58,7 +62,15 @@ public final class Main {
                 case "run" -> run(args);
                 case "probe" -> probe(args);
                 case "monitor" -> monitor(args);
-                case "plugins" -> plugins();
+                case "deploy" -> Cluster.deploy(args);
+                case "stop" -> Cluster.stop(args);
+                case "status" -> Cluster.status(args);
+                case "plugins" -> Plugins.list(args);
+                case "plugin" -> switch (arg(args, 1)) {
+                    case "check" -> Plugins.check(args);
+                    case "install" -> Plugins.install(args);
+                    default -> usage();
+                };
                 case "keygen" -> {
                     System.out.println(dev.arus.runtime.protect.Keyring.generate());
                     yield 0;
@@ -79,7 +91,14 @@ public final class Main {
                 + "       arus monitor <pipeline.yaml> [--catalog FILE]\n"
                 + "       arus run <pipeline.yaml> [--catalog FILE] [--checkpoints DIR] [--restore PATH|latest] [--parallelism N]\n"
                 + "                [--metrics-port N] [--monitor-interval SECONDS]\n"
-                + "       arus plugins\n"
+                + "       arus deploy <pipeline.yaml> --flink URL --checkpoints URI [--savepoints URI] [--restore PATH]\n"
+                + "                [--allow-non-restored-state] [--parallelism N] [--catalog FILE]\n"
+                + "       arus stop <pipeline.yaml> --flink URL [--savepoints URI]\n"
+                + "       arus status --flink URL\n"
+                + "       arus plugins [--plugins DIR]\n"
+                + "       arus plugin check <jar>\n"
+                + "       arus plugin install <jar> [--plugins DIR]\n"
+                + "  every pipeline command also takes --plugins DIR (default: ARUS_PLUGINS, else plugins/ next to arus.jar)\n"
                 + "       arus keygen");
         System.exit(2);
         return 2;
@@ -92,7 +111,10 @@ public final class Main {
         return dflt;
     }
 
-    static Compiler compiler(String[] args) throws IOException {
+    /** Plugins of the pipeline compiled last; their JARs are the job's user JARs. */
+    static Plugins.Loaded loaded;
+
+    static Compiler compiler(String[] args, PipelineDef def) throws IOException {
         String catalog = opt(args, "--catalog", null);
         java.util.Map<String, java.util.Map<String, dev.arus.runtime.protect.ProtectPlan.Rule>> marks = java.util.Map.of();
         if (catalog != null) {
@@ -101,17 +123,14 @@ public final class Main {
                     new com.fasterxml.jackson.core.type.TypeReference<java.util.LinkedHashMap<String, Object>>() {});
             marks = dev.arus.runtime.protect.ProtectPlan.catalog(yaml == null ? java.util.Map.of() : yaml);
         }
-        return new Compiler(PluginRegistry.discover(Main.class.getClassLoader()), new SecretResolver(), marks);
-    }
-
-    static int plugins() {
-        PluginRegistry.discover(Main.class.getClassLoader()).all().forEach((ref, i) ->
-                System.out.println(ref + "  " + i.descriptor().kind().name().toLowerCase() + "  type " + i.descriptor().nodeType()));
-        return 0;
+        loaded = Plugins.load(Plugins.dir(args), java.util.Arrays.asList(def.source().connector(), def.sink().connector()));
+        // libraries inside plugins may look classes up through the context classloader, as they do in a Flink task
+        Thread.currentThread().setContextClassLoader(loaded.loader());
+        return new Compiler(loaded.registry(), new SecretResolver(), marks);
     }
 
     static Compiler.Compilation compile(PipelineDef def, String[] args) throws IOException {
-        Compiler.Compilation c = compiler(args).compile(def);
+        Compiler.Compilation c = compiler(args, def).compile(def);
         for (Problem p : c.problems()) System.err.println(p);
         return c;
     }
@@ -134,7 +153,7 @@ public final class Main {
 
     static int probe(String[] args) throws IOException {
         PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
-        Compiler.Compilation c = compiler(args).compile(def);
+        Compiler.Compilation c = compiler(args, def).compile(def);
         for (Problem p : c.problems()) System.err.println(p);
         boolean ok = true;
         for (var e : c.probe().entrySet()) {
@@ -147,7 +166,7 @@ public final class Main {
 
     static int monitor(String[] args) throws Exception {
         PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
-        Compiler.Compilation c = compiler(args).compile(def);
+        Compiler.Compilation c = compiler(args, def).compile(def);
         int code = 0;
         for (Monitor m : c.monitors()) {
             try (m) {
@@ -165,13 +184,34 @@ public final class Main {
         return code;
     }
 
-    static int run(String[] args) throws Exception {
-        PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
+    static PipelineDef withParallelism(PipelineDef def, String[] args) {
         String par = opt(args, "--parallelism", null);
-        if (par != null)
-            def = new PipelineDef(def.name(), def.version(),
-                    new PipelineDef.Runtime(Integer.parseInt(par), def.runtime().checkpointInterval()),
-                    def.source(), def.sink(), def.nodes());
+        if (par == null) return def;
+        return new PipelineDef(def.name(), def.version(),
+                new PipelineDef.Runtime(Integer.parseInt(par), def.runtime().checkpointInterval()),
+                def.source(), def.sink(), def.nodes());
+    }
+
+    /** Checkpointing and restarts of a pipeline's job, the same locally and on a cluster. */
+    static void jobConfig(Configuration conf, PipelineDef def, String checkpointsUri) {
+        conf.setString("execution.checkpointing.interval", def.runtime().checkpointInterval().toMillis() + "ms");
+        conf.setString("execution.checkpointing.externalized-checkpoint-retention", "RETAIN_ON_CANCELLATION");
+        conf.setString("execution.checkpointing.num-retained", "3");
+        conf.setString("state.checkpoints.dir", checkpointsUri);
+        conf.setString("parallelism.default", String.valueOf(def.runtime().parallelism()));
+        conf.setString("restart-strategy.type", "fixed-delay");
+        conf.setString("restart-strategy.fixed-delay.attempts", "5");
+        conf.setString("restart-strategy.fixed-delay.delay", "2s");
+    }
+
+    static String rootMessage(Throwable e) {
+        Throwable t = e;
+        while (t.getCause() != null && t.getCause() != t) t = t.getCause();
+        return t.getClass().getSimpleName() + ": " + t.getMessage();
+    }
+
+    static int run(String[] args) throws Exception {
+        PipelineDef def = withParallelism(PipelineDef.load(Path.of(arg(args, 1))), args);
         Compiler.Compilation c = compile(def, args);
         if (c.hasErrors()) return 1;
 
@@ -193,20 +233,16 @@ public final class Main {
             Integer lost = checkSourceBeforeStart(c, restore != null);
             if (lost != null) return lost;
             Configuration conf = new Configuration();
-            conf.setString("execution.checkpointing.interval", def.runtime().checkpointInterval().toMillis() + "ms");
-            conf.setString("execution.checkpointing.externalized-checkpoint-retention", "RETAIN_ON_CANCELLATION");
-            conf.setString("execution.checkpointing.num-retained", "3");
-            conf.setString("state.checkpoints.dir", checkpoints.toUri().toString());
-            conf.setString("parallelism.default", String.valueOf(def.runtime().parallelism()));
+            jobConfig(conf, def, checkpoints.toUri().toString());
             conf.setString("taskmanager.numberOfTaskSlots", String.valueOf(Math.max(4, def.runtime().parallelism() + 1)));
-            conf.setString("restart-strategy.type", "fixed-delay");
-            conf.setString("restart-strategy.fixed-delay.attempts", "5");
-            conf.setString("restart-strategy.fixed-delay.delay", "2s");
             if (metricsPort != null) {
                 conf.setString("metrics.reporter.prom.factory.class", "org.apache.flink.metrics.prometheus.PrometheusReporterFactory");
                 conf.setString("metrics.reporter.prom.port", metricsPort);
             }
             if (restore != null) conf.setString("execution.state-recovery.path", restore);
+            // the pipeline's plugins are the job's user JARs, loaded child-first in one classloader per job
+            conf.set(org.apache.flink.configuration.PipelineOptions.JARS,
+                    loaded.jars().stream().map(p -> Plugins.url(p).toString()).toList());
 
             StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment(conf);
             c.build(env);
@@ -256,7 +292,7 @@ public final class Main {
      * the sink add the columns that reach it, and compile once more; that pipeline continues from the last checkpoint.
      */
     static Compiler.Compilation evolve(PipelineDef def, String[] args, PipelineStop stop) throws IOException {
-        Compiler compiler = compiler(args);
+        Compiler compiler = compiler(args, def);
         List<String> names = stop.added().stream().map(dev.arus.spi.Schema.Field::name).toList();
         Compiler.Compilation c = compiler.compile(def);
         try {

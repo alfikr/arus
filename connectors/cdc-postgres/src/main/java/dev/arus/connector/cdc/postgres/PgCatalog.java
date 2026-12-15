@@ -5,7 +5,6 @@ import dev.arus.spi.LogicalType;
 import dev.arus.spi.LogicalType.Kind;
 import dev.arus.spi.Schema;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -25,8 +24,17 @@ final class PgCatalog {
         p.setProperty("password", c.string("password", ""));
         p.setProperty("connectTimeout", "10");
         String url = "jdbc:postgresql://" + c.string("hostname") + ":" + c.integer("port", 5432) + "/" + c.string("database");
-        return DriverManager.getConnection(url, p);
+        Connection conn = DRIVER.connect(url, p);
+        if (conn == null) throw new SQLException("the PostgreSQL driver does not accept " + url, "08001");
+        return conn;
     }
+
+    /**
+     * This plugin's own driver, used directly: DriverManager could hand the URL to another plugin's relocated
+     * PostgreSQL driver (spec §5.7, one classloader per job). Debezium does go through DriverManager; it finds this
+     * driver because loading the class registers it, and the JDBC sink takes its own drivers out again.
+     */
+    private static final java.sql.Driver DRIVER = new org.postgresql.Driver();
 
     static Schema read(Config c) {
         List<String> tables = c.strings("tables");

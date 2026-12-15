@@ -11,16 +11,37 @@
   </parent>
   <artifactId>arus-cli</artifactId>
   <name>Arus CLI</name>
-  <description>arus validate | run: compile a pipeline and run it on a local Flink MiniCluster.</description>
+  <description>arus: validate, probe, run and deploy pipelines; check and install plugins.</description>
 
   <dependencies>
     <dependency><groupId>dev.arus</groupId><artifactId>arus-compiler</artifactId></dependency>
     <dependency><groupId>dev.arus</groupId><artifactId>arus-spi</artifactId></dependency>
     <dependency><groupId>dev.arus</groupId><artifactId>arus-runtime</artifactId></dependency>
-    <!-- Built-in plugins ship with the engine (spec §5.7). -->
-    <dependency><groupId>dev.arus</groupId><artifactId>arus-connector-cdc-postgres</artifactId></dependency>
-    <dependency><groupId>dev.arus</groupId><artifactId>arus-connector-jdbc</artifactId></dependency>
     <dependency><groupId>org.apache.flink</groupId><artifactId>flink-streaming-java</artifactId></dependency>
+    <!-- Flink API the engine provides to plugins, as the Flink runtime does in lib/ (spec §5.7) -->
+    <dependency><groupId>org.apache.flink</groupId><artifactId>flink-connector-base</artifactId></dependency>
+    <dependency><groupId>org.apache.flink</groupId><artifactId>flink-table-api-java</artifactId></dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId><artifactId>flink-table-api-java-bridge</artifactId><version>${flink.version}</version>
+    </dependency>
+    <!-- the job JAR for clusters, copied next to arus.jar below -->
+    <dependency>
+      <groupId>dev.arus</groupId><artifactId>arus-job</artifactId><version>${project.version}</version>
+      <scope>provided</scope>
+      <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
+    </dependency>
+    <!-- Built-in plugins ship with the engine (spec §5.7) as plugin JARs, installed into target/plugins below;
+         provided keeps them out of arus.jar and only orders the build. -->
+    <dependency>
+      <groupId>dev.arus</groupId><artifactId>arus-connector-cdc-postgres</artifactId><version>${project.version}</version><classifier>plugin</classifier>
+      <scope>provided</scope>
+      <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
+    </dependency>
+    <dependency>
+      <groupId>dev.arus</groupId><artifactId>arus-connector-jdbc</artifactId><version>${project.version}</version><classifier>plugin</classifier>
+      <scope>provided</scope>
+      <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
+    </dependency>
     <dependency><groupId>org.apache.flink</groupId><artifactId>flink-clients</artifactId></dependency>
     <!-- run with metrics-port: the job metrics (spec §5.8, §13) in Prometheus format -->
     <dependency>
@@ -60,6 +81,78 @@
                   <mainClass>dev.arus.cli.Main</mainClass>
                 </transformer>
               </transformers>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>job-jar</id>
+            <phase>package</phase>
+            <goals><goal>copy</goal></goals>
+            <configuration>
+              <artifactItems>
+                <artifactItem>
+                  <groupId>dev.arus</groupId><artifactId>arus-job</artifactId><version>${project.version}</version>
+                  <destFileName>arus-job.jar</destFileName>
+                </artifactItem>
+              </artifactItems>
+              <outputDirectory>${project.build.directory}</outputDirectory>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <!-- a build installs the built-in plugins afresh; installed versions are immutable, also in target/plugins -->
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-clean-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>clean-plugins</id>
+            <phase>prepare-package</phase>
+            <goals><goal>clean</goal></goals>
+            <configuration>
+              <excludeDefaultDirectories>true</excludeDefaultDirectories>
+              <filesets><fileset><directory>${project.build.directory}/plugins</directory></fileset></filesets>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <!-- install the built-in plugins with arus itself: the same check and hash as for any other plugin -->
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.0.0</version>
+        <executions>
+          <execution>
+            <id>install-cdc-postgres</id>
+            <phase>package</phase>
+            <goals><goal>exec</goal></goals>
+            <configuration>
+              <executable>${java.home}/bin/java</executable>
+              <arguments>
+                <argument>-jar</argument><argument>${project.build.directory}/arus.jar</argument>
+                <argument>plugin</argument><argument>install</argument>
+                <argument>${project.basedir}/../connectors/cdc-postgres/target/arus-connector-cdc-postgres-${project.version}-plugin.jar</argument>
+                <argument>--plugins</argument><argument>${project.build.directory}/plugins</argument>
+              </arguments>
+            </configuration>
+          </execution>
+          <execution>
+            <id>install-jdbc</id>
+            <phase>package</phase>
+            <goals><goal>exec</goal></goals>
+            <configuration>
+              <executable>${java.home}/bin/java</executable>
+              <arguments>
+                <argument>-jar</argument><argument>${project.build.directory}/arus.jar</argument>
+                <argument>plugin</argument><argument>install</argument>
+                <argument>${project.basedir}/../connectors/jdbc/target/arus-connector-jdbc-${project.version}-plugin.jar</argument>
+                <argument>--plugins</argument><argument>${project.build.directory}/plugins</argument>
+              </arguments>
             </configuration>
           </execution>
         </executions>
