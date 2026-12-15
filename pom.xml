@@ -123,6 +123,12 @@
         <artifactId>mysql-connector-j</artifactId>
         <version>9.1.0</version>
       </dependency>
+      <!-- class file reader of the plugin JAR check (PluginJar); Flink carries its own, relocated copy -->
+      <dependency>
+        <groupId>org.ow2.asm</groupId>
+        <artifactId>asm</artifactId>
+        <version>9.9.1</version>
+      </dependency>
       <!-- Calcite brings commons-text 1.11, which needs commons-lang3 3.13 (Range.of); Flink 1.20 brings 3.12.
            Newer commons-lang3 is compatible with Flink's use. -->
       <dependency>

@@ -68,11 +68,84 @@ final class Cluster {
         return out;
     }
 
-    /** A path or URI as a URI the cluster understands; a plain local path becomes file://. */
-    static String uri(String s) {
+    /**
+     * Schemes of storage a Flink cluster reaches through its file systems (s3, gs, hdfs, Azure, OSS). Others are
+     * refused, not guessed: a typo such as {@code s4://} would otherwise become a relative local path.
+     */
+    static final java.util.Set<String> REMOTE_SCHEMES =
+            java.util.Set.of("s3", "s3a", "s3p", "gs", "hdfs", "viewfs", "abfs", "abfss", "wasb", "wasbs", "oss");
+
+    /** Storage for checkpoints and savepoints: a URI for the cluster, and whether it is a path on this machine. */
+    record Location(URI uri, boolean local) {
+        @Override public String toString() { return uri.toString(); }
+
+        /** {@code <this>/<segment>}, built on the URI's path; the segment is one plain file name. */
+        Location child(String segment) {
+            if (segment == null || !segment.matches("[A-Za-z0-9_.-]+") || segment.equals(".") || segment.equals(".."))
+                throw new IllegalArgumentException("not a plain directory name: " + segment);
+            String path = uri.getPath() == null || uri.getPath().isEmpty() ? "/" : uri.getPath();
+            path = path.replaceAll("/+$", "") + "/" + segment;
+            try {
+                // a local file: URI keeps its empty authority, file:///path, as Path.toUri writes it
+                String authority = uri.getRawAuthority() == null ? (local ? "" : null) : uri.getAuthority();
+                return new Location(new URI(uri.getScheme(), authority, path, null, null), local);
+            } catch (java.net.URISyntaxException e) {
+                throw new IllegalArgumentException(e.getMessage(), e);
+            }
+        }
+    }
+
+    /** A scheme of two or more characters followed by ':'; one letter is a Windows drive, as in C:\\x or C:/x. */
+    private static final java.util.regex.Pattern SCHEME = java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9+.-]+:.*");
+
+    /**
+     * {@code --checkpoints}, {@code --savepoints} or {@code --restore} as storage. With a scheme it is parsed as a
+     * {@link URI}: {@code file:} must be an absolute local path, a scheme of {@link #REMOTE_SCHEMES} needs an
+     * authority (bucket, name node), and any other scheme, an opaque URI, a query or a fragment is refused. Without a
+     * scheme it is a local path, made absolute and normalized. A local location is only reachable by the cluster if
+     * it sees the same path (a shared file system).
+     */
+    static Location location(String option, String s) {
         if (s == null) return null;
-        if (s.matches("[a-zA-Z][a-zA-Z0-9+.-]*://.*")) return s;
-        return Path.of(s).toAbsolutePath().toUri().toString();
+        if (s.isBlank()) throw new IllegalArgumentException(option + " is empty");
+        if (!SCHEME.matcher(s).matches()) return local(Path.of(s));
+        URI u;
+        try {
+            u = new URI(s);
+        } catch (java.net.URISyntaxException e) {
+            throw new IllegalArgumentException(option + ": " + s + " is not a valid URI: " + e.getReason());
+        }
+        String scheme = u.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if (u.isOpaque())
+            throw new IllegalArgumentException(option + ": " + s + " is not hierarchical; write " + scheme + "://...");
+        if (u.getRawQuery() != null || u.getRawFragment() != null)
+            throw new IllegalArgumentException(option + ": " + s + " must not have a query or fragment");
+        if (scheme.equals("file")) {
+            String authority = u.getAuthority();
+            if (authority != null && !authority.isEmpty() && !authority.equals("localhost"))
+                throw new IllegalArgumentException(option + ": " + s + " names host " + authority + "; a file: URI is a "
+                        + "local path, use file:///path");
+            if (u.getPath() == null || !u.getPath().startsWith("/"))
+                throw new IllegalArgumentException(option + ": " + s + " is not an absolute path");
+            return local(Path.of(u.getPath()));
+        }
+        if (!REMOTE_SCHEMES.contains(scheme))
+            throw new IllegalArgumentException(option + ": unknown scheme " + scheme + ": in " + s + "; use a local path, "
+                    + "file:///path, or one of " + new java.util.TreeSet<>(REMOTE_SCHEMES));
+        if (u.getAuthority() == null || u.getAuthority().isEmpty())
+            throw new IllegalArgumentException(option + ": " + s + " needs a bucket or host: " + scheme + "://<bucket>/path");
+        URI n = u.normalize();
+        if (n.getPath() != null && (n.getPath().startsWith("/..") || n.getPath().equals("..")))
+            throw new IllegalArgumentException(option + ": " + s + " leaves its root");
+        try {
+            return new Location(new URI(scheme, n.getAuthority(), n.getPath(), null, null), false);
+        } catch (java.net.URISyntaxException e) {
+            throw new IllegalArgumentException(option + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static Location local(Path p) {
+        return new Location(p.toAbsolutePath().normalize().toUri(), true);
     }
 
     static Path jobJar() {
@@ -85,13 +158,18 @@ final class Cluster {
         PipelineDef def = Main.withParallelism(PipelineDef.load(Path.of(Main.arg(args, 1))), args);
         Compiler.Compilation c = Main.compile(def, args);
         if (c.hasErrors()) return 1;
-        String checkpoints = uri(Main.opt(args, "--checkpoints", null));
-        if (checkpoints == null)
+        Location cp = location("--checkpoints", Main.opt(args, "--checkpoints", null));
+        if (cp == null)
             throw new IllegalArgumentException("--checkpoints URI is required: storage the cluster can reach, e.g. s3://... "
                     + "or a shared file system");
-        checkpoints = checkpoints.replaceAll("/+$", "") + "/" + def.name();
-        String savepoints = uri(Main.opt(args, "--savepoints", checkpoints + "/savepoints"));
-        String restore = uri(Main.opt(args, "--restore", null));
+        cp = cp.child(def.name());
+        Location sp = Main.opt(args, "--savepoints", null) == null ? cp.child("savepoints")
+                : location("--savepoints", Main.opt(args, "--savepoints", null));
+        Location rs = location("--restore", Main.opt(args, "--restore", null));
+        for (Location l : java.util.Arrays.asList(cp, sp, rs))
+            if (l != null && l.local())
+                System.out.println("arus: " + l + " is a path on this machine; the cluster must see it at the same path");
+        String checkpoints = cp.toString(), savepoints = sp.toString(), restore = rs == null ? null : rs.toString();
 
         Configuration rest = rest(args);
         try (RestClusterClient<StandaloneClusterId> client = client(rest)) {
@@ -170,7 +248,8 @@ final class Cluster {
             int code = 0;
             for (JobStatusMessage j : jobs) {
                 try {
-                    String dir = uri(Main.opt(args, "--savepoints", null));
+                    Location given = location("--savepoints", Main.opt(args, "--savepoints", null));
+                    String dir = given == null ? null : given.toString();
                     if (dir == null) dir = savepointsOf(client, j.getJobId());
                     String sp = client.stopWithSavepoint(j.getJobId(), false, dir, SavepointFormatType.CANONICAL)
                             .get(10, TimeUnit.MINUTES);

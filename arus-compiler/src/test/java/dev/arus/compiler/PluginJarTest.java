@@ -154,6 +154,47 @@ class PluginJarTest {
     }
 
     @Test
+    void referencesOutsideTheConstantPoolClassesAreChecked() throws IOException {
+        // Jackson named only in an annotation and a field descriptor: no CONSTANT_Class entry for it
+        org.objectweb.asm.ClassWriter w = new org.objectweb.asm.ClassWriter(0);
+        w.visit(org.objectweb.asm.Opcodes.V17, org.objectweb.asm.Opcodes.ACC_PUBLIC, "com/acme/orders/Row", null,
+                "java/lang/Object", null);
+        w.visitAnnotation("Lcom/fasterxml/jackson/annotation/JsonInclude;", true).visitEnd();
+        w.visitField(0, "node", "Lcom/fasterxml/jackson/databind/JsonNode;", null, null).visitEnd();
+        w.visitEnd();
+        PluginJar.Report r = check.check(jar(DESCRIPTOR, Map.of("com/acme/orders/Row.class", w.toByteArray())));
+        assertFalse(r.ok());
+        assertTrue(text(r).contains("com.fasterxml.jackson (2, e.g."), text(r));
+    }
+
+    @Test
+    void unreadableClassFilesAreErrors() throws IOException {
+        PluginJar.Report r = check.check(jar(DESCRIPTOR, Map.of("com/acme/orders/Broken.class",
+                new byte[] {(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0, 0})));
+        assertFalse(r.ok());
+        assertTrue(text(r).contains("ERROR cannot read 1 class file(s), so their references are unchecked: "
+                + "[com.acme.orders.Broken]"), text(r));
+    }
+
+    @Test
+    void versionMustBeStrict() throws IOException {
+        for (String v : List.of("1.0", "01.0.0", "1.0.0/../../x", "1.0.0-", "1.0.0+build", "1.0.0-rc..1"))
+            assertTrue(text(check.check(jar(DESCRIPTOR.replace("version: 1.0.0", "version: \"" + v + "\""), Map.of())))
+                    .contains("version " + v + " is not MAJOR.MINOR.PATCH"), v);
+        assertTrue(check.check(jar(DESCRIPTOR.replace("version: 1.0.0", "version: 1.2.0-rc.1"), Map.of())).ok());
+    }
+
+    @Test
+    void jarFileNameChecksIdAndVersion() {
+        assertEquals("acme.orders@1.2.0-rc.1.jar", Descriptor.jarFileName("acme.orders", "1.2.0-rc.1"));
+        for (String[] bad : List.of(new String[] {"acme.orders", "../../evil"}, new String[] {"../acme.x", "1.0.0"},
+                new String[] {"acme/orders.x", "1.0.0"}, new String[] {"acme.orders", "1.0.0/x"},
+                new String[] {"acme.orders", null}, new String[] {"Acme.Orders", "1.0.0"}, new String[] {"acme.orders", "1.0.0\n"}))
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> Descriptor.jarFileName(bad[0], bad[1]), String.join(",", java.util.Arrays.asList(bad)));
+    }
+
+    @Test
     void versionRanges() {
         VersionRange r = VersionRange.parse(">=1.20 <2.1");
         assertTrue(r.contains("1.20.1"));

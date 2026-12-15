@@ -2,8 +2,6 @@ package dev.arus.compiler;
 
 import dev.arus.spi.ConnectorPlugin;
 import dev.arus.spi.Spi;
-import java.io.ByteArrayInputStream;
-import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -34,8 +32,9 @@ import java.util.regex.Pattern;
  *   <li>every class lies in the plugin's package (and below) or in {@code arus.shaded.<id>}, the relocation prefix
  *       of the build template;</li>
  *   <li>every class those classes refer to outside the private namespace is provided by the engine: the JDK, the Arus
- *       SPI, Flink, or SLF4J (Flink's logging API). A reference that the engine satisfies only because it carries the
- *       same library for itself (Jackson, Guava, ...) is an error: it works by accident and breaks when the engine
+ *       SPI, Flink, or SLF4J (Flink's logging API). References are read with ASM from the constant pool,
+ *       descriptors, generic signatures, annotations and bootstrap methods ({@link ClassReferences}). A reference
+ *       that the engine satisfies only because it carries the same library for itself (Jackson, Guava, ...) is an error: it works by accident and breaks when the engine
  *       changes. A reference that nothing satisfies is a warning: an optional dependency of a bundled library, which
  *       fails only if that code is reached.</li>
  * </ul>
@@ -136,7 +135,7 @@ public final class PluginJar {
             Map<String, Integer> outside = new TreeMap<>();
             Map<String, Set<String>> leaked = new TreeMap<>(), absent = new TreeMap<>(), flink = new TreeMap<>(),
                     unbundled = new TreeMap<>();
-            Set<String> inJar = new java.util.HashSet<>();
+            Set<String> inJar = new java.util.HashSet<>(), unreadable = new java.util.TreeSet<>();
             for (Enumeration<JarEntry> en = jf.entries(); en.hasMoreElements(); ) {
                 String n = en.nextElement().getName();
                 if (n.endsWith(".class")) inJar.add(n.substring(0, n.length() - ".class".length()));
@@ -157,7 +156,14 @@ public final class PluginJar {
                 try (InputStream in = jf.getInputStream(e)) {
                     bytes = in.readAllBytes();
                 }
-                for (String ref : referencedClasses(bytes)) {
+                Set<String> refs;
+                try {
+                    refs = referencedClasses(bytes);
+                } catch (IOException ex) {
+                    unreadable.add(cls.replace('/', '.'));
+                    continue;
+                }
+                for (String ref : refs) {
                     if (shadedPath != null && ref.startsWith(shadedPath) && !inJar.contains(ref)) {
                         String original = ref.substring(shadedPath.length());
                         if (engine.getResource(original + ".class") != null)
@@ -175,6 +181,9 @@ public final class PluginJar {
                 }
             }
             String relocate = shaded == null ? "the plugin's private package" : shaded;
+            if (!unreadable.isEmpty())
+                f.add(new Finding(Level.ERROR, "cannot read " + unreadable.size() + " class file(s), so their references are "
+                        + "unchecked: " + unreadable.stream().limit(5).toList()));
             if (!outside.isEmpty()) {
                 int total = outside.values().stream().mapToInt(Integer::intValue).sum();
                 f.add(new Finding(Level.ERROR, "bundles " + total + " classes outside its private packages ("
@@ -217,8 +226,10 @@ public final class PluginJar {
             f.add(new Finding(Level.ERROR, "descriptor needs id, version and kind"));
             return;
         }
-        if (!d.id().matches("[a-z0-9]+(\\.[a-z0-9][a-z0-9-]*)+"))
+        if (!Descriptor.ID.matcher(d.id()).matches())
             f.add(new Finding(Level.ERROR, "id " + d.id() + " needs a namespace, e.g. acme.my-source (lower case)"));
+        if (!Descriptor.VERSION.matcher(d.version()).matches())
+            f.add(new Finding(Level.ERROR, "version " + d.version() + " is not MAJOR.MINOR.PATCH[-pre.release], e.g. 1.2.0"));
         range("spi", d.spi(), Spi.VERSION, f);
         range("flink", d.flink(), flinkVersion, f);
         if (d.stateVersion() == null)
@@ -301,47 +312,13 @@ public final class PluginJar {
         return out;
     }
 
-    /** Internal names of the classes in a class file's constant pool (CONSTANT_Class), array types unwrapped. */
+    /** Every class a class file refers to; see {@link ClassReferences}. */
     static Set<String> referencedClasses(byte[] classFile) throws IOException {
-        DataInputStream in = new DataInputStream(new ByteArrayInputStream(classFile));
-        if (in.readInt() != 0xCAFEBABE) throw new IOException("not a class file");
-        in.readUnsignedShort();
-        in.readUnsignedShort();
-        int n = in.readUnsignedShort();
-        String[] utf8 = new String[n];
-        int[] classIdx = new int[n];
-        int classes = 0;
-        for (int i = 1; i < n; i++) {
-            int tag = in.readUnsignedByte();
-            switch (tag) {
-                case 1 -> utf8[i] = in.readUTF();
-                case 7 -> classIdx[classes++] = in.readUnsignedShort();
-                case 8, 16, 19, 20 -> in.readUnsignedShort();
-                case 3, 4, 9, 10, 11, 12, 17, 18 -> in.readInt();
-                case 5, 6 -> {
-                    in.readLong();
-                    i++;
-                }
-                case 15 -> {
-                    in.readUnsignedByte();
-                    in.readUnsignedShort();
-                }
-                default -> throw new IOException("unknown constant pool tag " + tag);
-            }
+        try {
+            return ClassReferences.of(classFile);
+        } catch (RuntimeException e) {
+            throw new IOException("not a readable class file: " + e, e);
         }
-        Set<String> out = new LinkedHashSet<>();
-        for (int k = 0; k < classes; k++) {
-            String s = utf8[classIdx[k]];
-            if (s == null) continue;
-            int a = 0;
-            while (a < s.length() && s.charAt(a) == '[') a++;
-            if (a > 0) {
-                if (s.charAt(a) != 'L') continue;   // primitive array
-                s = s.substring(a + 1, s.length() - 1);
-            }
-            out.add(s);
-        }
-        return out;
     }
 
     private static String firstLine(String s) {

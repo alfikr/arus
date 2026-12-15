@@ -1,5 +1,6 @@
 package dev.arus.cli;
 
+import dev.arus.compiler.Descriptor;
 import dev.arus.compiler.PluginJar;
 import dev.arus.compiler.PluginRegistry;
 import java.io.IOException;
@@ -8,6 +9,7 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -122,8 +124,15 @@ final class Plugins {
         if (!r.ok()) return 1;
         Path dir = dir(args);
         Files.createDirectories(dir);
-        Path target = dir.resolve(r.descriptor().ref() + ".jar");
-        if (Files.exists(target)) {
+        Path target;
+        try {
+            target = installTarget(dir, r.descriptor().id(), r.descriptor().version());
+        } catch (IllegalArgumentException e) {
+            System.err.println("arus: refused: " + e.getMessage());
+            return 1;
+        }
+        dir = target.getParent();
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             String have = Files.exists(sumFile(target)) ? Files.readString(sumFile(target)).trim().split("\\s+")[0] : "";
             if (have.equalsIgnoreCase(r.sha256()) && PluginJar.sha256(target).equalsIgnoreCase(r.sha256())) {
                 System.out.println("arus: " + r.ref() + " is already installed in " + dir);
@@ -140,7 +149,8 @@ final class Plugins {
             System.err.println("arus: " + src + " changed while it was installed");
             return 1;
         }
-        Files.writeString(sumFile(target), r.sha256() + "  " + target.getFileName() + "\n");
+        Files.writeString(sumFile(target), r.sha256() + "  " + target.getFileName() + "\n", StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
         Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
         String audit = Instant.now() + " install " + r.ref() + " sha256=" + r.sha256() + " from=" + src
                 + " by=" + System.getProperty("user.name") + "\n";
@@ -148,6 +158,26 @@ final class Plugins {
                 StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         System.out.println("arus: installed " + r.ref() + " in " + dir);
         return 0;
+    }
+
+    /**
+     * Where a plugin is installed: {@code <id>@<version>.jar} directly in the installation directory. Id and version
+     * are checked strictly before they form a file name ({@link Descriptor#jarFileName}); the directory is resolved to
+     * its real path, and the normalized target, as well as its {@code .sha256} file, must be a direct child of it and
+     * neither a link nor anything but a regular file. Each check alone would stop a traversal; both stay, so a later
+     * change to one does not open the other.
+     */
+    static Path installTarget(Path dir, String id, String version) throws IOException {
+        String name = Descriptor.jarFileName(id, version);
+        Path base = dir.toRealPath();
+        Path target = base.resolve(name).normalize();
+        for (Path p : List.of(target, sumFile(target))) {
+            if (!base.equals(p.getParent()))
+                throw new IllegalArgumentException(p + " is outside the plugin directory " + base);
+            if (Files.isSymbolicLink(p) || Files.exists(p, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS))
+                throw new IllegalArgumentException(p + " exists and is not a regular file");
+        }
+        return target;
     }
 
     /** {@code arus plugins}: installed plugins with kind and node type. */

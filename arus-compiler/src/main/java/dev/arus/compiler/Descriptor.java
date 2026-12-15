@@ -31,6 +31,25 @@ public record Descriptor(
 
     public String ref() { return id + "@" + version; }
 
+    /** Plugin id: a namespace and a name, lower case, e.g. {@code acme.orders-source}; no separators or dot runs. */
+    public static final java.util.regex.Pattern ID = java.util.regex.Pattern.compile("[a-z0-9]+(\\.[a-z0-9][a-z0-9-]*)+");
+
+    /**
+     * Plugin version, strict: {@code MAJOR.MINOR.PATCH} without leading zeros, optionally a pre-release of
+     * dot-separated alphanumeric identifiers ({@code 1.2.0-rc.1}). Nothing else, so a version can be part of a file name.
+     */
+    public static final java.util.regex.Pattern VERSION = java.util.regex.Pattern.compile(
+            "(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})(-[0-9A-Za-z]+(\\.[0-9A-Za-z]+)*)?");
+
+    /** The file name of the installed JAR, {@code <id>@<version>.jar}, after checking id and version strictly. */
+    public static String jarFileName(String id, String version) {
+        if (id == null || !ID.matcher(id).matches())
+            throw new IllegalArgumentException("plugin id " + id + " is not of the form namespace.name (lower case)");
+        if (version == null || !VERSION.matcher(version).matches())
+            throw new IllegalArgumentException("plugin version " + version + " is not MAJOR.MINOR.PATCH[-pre.release]");
+        return id + "@" + version + ".jar";
+    }
+
     @JsonIgnoreProperties(ignoreUnknown = false)
     public record Capabilities(
             // source
