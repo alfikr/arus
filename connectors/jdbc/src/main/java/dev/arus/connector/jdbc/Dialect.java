@@ -198,7 +198,7 @@ enum Dialect {
             p.setProperty("forceConnectionTimeZoneToSession", "true");
             p.setProperty("preserveInstants", "true");
         }
-        return java.sql.DriverManager.getConnection(url, p);
+        return Drivers.connect(url, p);
     }
 
     private static int dt(Integer p) { return p == null ? 6 : p; }

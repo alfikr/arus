@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Build template for Arus plugins (spec §5.7 "Paket"). A plugin inherits this POM and sets two properties:
+
+    arus.plugin.id       its id, e.g. acme.orders-source; the relocation prefix is derived from it
+    arus.plugin.shaded   arus.shaded.<id with every non-alphanumeric character as _>, e.g. arus.shaded.acme_orders_source
+
+  The package phase builds target/<artifact>-<version>-plugin.jar: the plugin's classes, and all its dependencies
+  relocated under arus.shaded.<id>. The Arus SPI, Flink, and SLF4J come from the engine: declare them provided.
+  arus plugin check (and arus plugin install) refuses a JAR that still carries other classes outside the plugin's own
+  package and its relocation prefix.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>dev.arus</groupId>
+    <artifactId>arus-parent</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <relativePath>../pom.xml</relativePath>
+  </parent>
+  <artifactId>arus-plugin-parent</artifactId>
+  <packaging>pom</packaging>
+  <name>Arus plugin build template</name>
+
+  <dependencies>
+    <dependency><groupId>dev.arus</groupId><artifactId>arus-spi</artifactId><scope>provided</scope></dependency>
+    <dependency><groupId>org.apache.flink</groupId><artifactId>flink-streaming-java</artifactId><scope>provided</scope></dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>arus-plugin</id>
+            <phase>package</phase>
+            <goals><goal>shade</goal></goals>
+            <configuration>
+              <shadedArtifactAttached>true</shadedArtifactAttached>
+              <shadedClassifierName>plugin</shadedClassifierName>
+              <createDependencyReducedPom>false</createDependencyReducedPom>
+              <artifactSet>
+                <excludes>
+                  <!-- provided by the engine or the Flink runtime -->
+                  <exclude>dev.arus:arus-spi</exclude>
+                  <exclude>org.slf4j:*</exclude>
+                  <exclude>org.apache.logging.log4j:*</exclude>
+                  <exclude>ch.qos.reload4j:*</exclude>
+                  <exclude>log4j:log4j</exclude>
+                  <exclude>org.apache.flink:flink-shaded-*</exclude>
+                  <!-- annotations only -->
+                  <exclude>com.google.code.findbugs:jsr305</exclude>
+                </excludes>
+              </artifactSet>
+              <filters>
+                <filter>
+                  <artifact>*:*</artifact>
+                  <excludes>
+                    <exclude>module-info.class</exclude>
+                    <!-- the shade plugin does not relocate multi-release classes; the base classes stay -->
+                    <exclude>META-INF/versions/**</exclude>
+                    <exclude>META-INF/*.SF</exclude>
+                    <exclude>META-INF/*.DSA</exclude>
+                    <exclude>META-INF/*.RSA</exclude>
+                    <exclude>META-INF/maven/**</exclude>
+                  </excludes>
+                </filter>
+              </filters>
+              <relocations>
+                <!-- Flink CDC lives under org.apache.flink but is not part of the Flink runtime -->
+                <relocation>
+                  <pattern>org.apache.flink.cdc.</pattern>
+                  <shadedPattern>${arus.plugin.shaded}.org.apache.flink.cdc.</shadedPattern>
+                </relocation>
+                <relocation><pattern>com.sun.jna.</pattern><shadedPattern>${arus.plugin.shaded}.com.sun.jna.</shadedPattern></relocation>
+                <relocation>
+                  <pattern>javax.</pattern>
+                  <shadedPattern>${arus.plugin.shaded}.javax.</shadedPattern>
+                  <excludes>
+                    <!-- JDK (Java 17) -->
+                    <exclude>javax.accessibility.**</exclude>
+                    <exclude>javax.annotation.processing.**</exclude>
+                    <exclude>javax.crypto.**</exclude>
+                    <exclude>javax.imageio.**</exclude>
+                    <exclude>javax.lang.model.**</exclude>
+                    <exclude>javax.management.**</exclude>
+                    <exclude>javax.naming.**</exclude>
+                    <exclude>javax.net.**</exclude>
+                    <exclude>javax.print.**</exclude>
+                    <exclude>javax.rmi.ssl.**</exclude>
+                    <exclude>javax.script.**</exclude>
+                    <exclude>javax.security.**</exclude>
+                    <exclude>javax.smartcardio.**</exclude>
+                    <exclude>javax.sound.**</exclude>
+                    <exclude>javax.sql.**</exclude>
+                    <exclude>javax.swing.**</exclude>
+                    <exclude>javax.tools.**</exclude>
+                    <exclude>javax.transaction.xa.**</exclude>
+                    <exclude>javax.xml.**</exclude>
+                  </excludes>
+                </relocation>
+                <relocation>
+                  <pattern>org.</pattern>
+                  <shadedPattern>${arus.plugin.shaded}.org.</shadedPattern>
+                  <excludes>
+                    <exclude>org.apache.flink.**</exclude>
+                    <exclude>org.slf4j.**</exclude>
+                    <!-- JDK -->
+                    <exclude>org.w3c.dom.**</exclude>
+                    <exclude>org.xml.sax.**</exclude>
+                    <exclude>org.ietf.jgss.**</exclude>
+                  </excludes>
+                </relocation>
+                <relocation>
+                  <pattern>com.</pattern>
+                  <shadedPattern>${arus.plugin.shaded}.com.</shadedPattern>
+                  <excludes>
+                    <!-- JDK -->
+                    <exclude>com.sun.**</exclude>
+                  </excludes>
+                </relocation>
+                <relocation><pattern>io.</pattern><shadedPattern>${arus.plugin.shaded}.io.</shadedPattern></relocation>
+                <relocation><pattern>net.</pattern><shadedPattern>${arus.plugin.shaded}.net.</shadedPattern></relocation>
+                <relocation><pattern>jakarta.</pattern><shadedPattern>${arus.plugin.shaded}.jakarta.</shadedPattern></relocation>
+                <relocation><pattern>edu.</pattern><shadedPattern>${arus.plugin.shaded}.edu.</shadedPattern></relocation>
+                <!-- optional dependencies of common libraries that have no reverse-domain package -->
+                <relocation><pattern>javassist.</pattern><shadedPattern>${arus.plugin.shaded}.javassist.</shadedPattern></relocation>
+                <relocation><pattern>waffle.</pattern><shadedPattern>${arus.plugin.shaded}.waffle.</shadedPattern></relocation>
+              </relocations>
+              <transformers>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ApacheNoticeResourceTransformer"/>
+              </transformers>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

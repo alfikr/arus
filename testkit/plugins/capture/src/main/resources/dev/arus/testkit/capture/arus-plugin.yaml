@@ -1,0 +1,16 @@
+id: arus.testkit-capture
+version: 0.1.0
+kind: sink
+node_type: capture
+spi: ">=0.1 <1.0"
+flink: ">=1.20 <2.0"
+config_schema:
+  required: [dir]
+capabilities:
+  delivery: at_least_once        # records everything it receives, replays included: that is what it is for
+  upsert_key: true
+  operations: [upsert, delete]
+  schema_evolution: none
+monitors: []
+resources: []
+state_version: 1

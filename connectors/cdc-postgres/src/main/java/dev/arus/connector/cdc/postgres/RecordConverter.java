@@ -205,7 +205,7 @@ final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord>
     static Object convert(Object v, String connectName, Schema.Field f) {
         if (v == null) return null;
         LogicalType t = f.type();
-        String n = connectName == null ? "" : connectName;
+        ColumnTypes.Name n = ColumnTypes.name(connectName);   // not a string switch: see ColumnTypes.Name
         return switch (t.kind()) {
             case BOOLEAN -> (Boolean) v;
             case INT -> ((Number) v).intValue();
@@ -217,15 +217,15 @@ final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord>
             case BYTES -> v instanceof ByteBuffer bb ? bytes(bb) : (byte[]) v;
             case DATE -> LocalDate.ofEpochDay(((Number) v).longValue());
             case TIME -> LocalTime.ofNanoOfDay(switch (n) {
-                case "io.debezium.time.MicroTime" -> ((Number) v).longValue() * 1_000L;
-                case "io.debezium.time.NanoTime" -> ((Number) v).longValue();
+                case MICRO_TIME -> ((Number) v).longValue() * 1_000L;
+                case NANO_TIME -> ((Number) v).longValue();
                 default -> ((Number) v).longValue() * 1_000_000L;   // io.debezium.time.Time: millis
             });
             case TIMESTAMP -> {
                 long x = ((Number) v).longValue();
                 Instant i = switch (n) {
-                    case "io.debezium.time.MicroTimestamp" -> Instant.ofEpochSecond(Math.floorDiv(x, 1_000_000L), Math.floorMod(x, 1_000_000L) * 1_000L);
-                    case "io.debezium.time.NanoTimestamp" -> Instant.ofEpochSecond(Math.floorDiv(x, 1_000_000_000L), Math.floorMod(x, 1_000_000_000L));
+                    case MICRO_TIMESTAMP -> Instant.ofEpochSecond(Math.floorDiv(x, 1_000_000L), Math.floorMod(x, 1_000_000L) * 1_000L);
+                    case NANO_TIMESTAMP -> Instant.ofEpochSecond(Math.floorDiv(x, 1_000_000_000L), Math.floorMod(x, 1_000_000_000L));
                     default -> Instant.ofEpochMilli(x);
                 };
                 yield LocalDateTime.ofInstant(i, ZoneOffset.UTC);

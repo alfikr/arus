@@ -13,15 +13,21 @@
     <module>arus-spi</module>
     <module>arus-runtime</module>
     <module>arus-compiler</module>
+    <module>plugin-parent</module>
     <module>connectors/cdc-postgres</module>
     <module>connectors/jdbc</module>
+    <module>arus-job</module>
     <module>arus-cli</module>
+    <module>testkit/plugins/generate</module>
+    <module>testkit/plugins/capture</module>
     <module>testkit</module>
   </modules>
 
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <!-- reproducible JARs: a rebuild of an unchanged plugin has the same hash, as installed versions are immutable -->
+    <project.build.outputTimestamp>2026-01-01T00:00:00Z</project.build.outputTimestamp>
     <flink.version>1.20.1</flink.version>
     <flink-cdc.version>3.4.0</flink-cdc.version>
     <jackson.version>2.17.2</jackson.version>
@@ -116,6 +122,19 @@
         <groupId>com.mysql</groupId>
         <artifactId>mysql-connector-j</artifactId>
         <version>9.1.0</version>
+      </dependency>
+      <!-- class file reader of the plugin JAR check (PluginJar); Flink carries its own, relocated copy -->
+      <dependency>
+        <groupId>org.ow2.asm</groupId>
+        <artifactId>asm</artifactId>
+        <version>9.9.1</version>
+      </dependency>
+      <!-- Calcite brings commons-text 1.11, which needs commons-lang3 3.13 (Range.of); Flink 1.20 brings 3.12.
+           Newer commons-lang3 is compatible with Flink's use. -->
+      <dependency>
+        <groupId>org.apache.commons</groupId>
+        <artifactId>commons-lang3</artifactId>
+        <version>3.17.0</version>
       </dependency>
       <dependency>
         <groupId>org.apache.logging.log4j</groupId>

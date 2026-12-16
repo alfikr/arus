@@ -14,7 +14,11 @@
   <description>End-to-end tests: the arus CLI as a separate process against real databases.</description>
 
   <dependencies>
-    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
+    <!-- the conformance base classes (src/main) are JUnit tests that plugin projects extend -->
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId></dependency>
+    <dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId></dependency>
+    <!-- Workload of the generate plugin: sink conformance tests compare the sink against it -->
+    <dependency><groupId>dev.arus</groupId><artifactId>arus-testkit-generate</artifactId><version>${project.version}</version></dependency>
     <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><scope>test</scope></dependency>
     <dependency><groupId>com.mysql</groupId><artifactId>mysql-connector-j</artifactId><scope>test</scope></dependency>
   </dependencies>

@@ -15,46 +15,76 @@ final class ColumnTypes {
 
     static final String LENGTH = "__debezium.source.column.length";
 
+    /**
+     * Connect schema names this plugin reads. Never {@code switch} on such names: the build relocates Debezium and
+     * Kafka Connect, and with them their schema names as well as these string literals, but a string switch jumps by
+     * hash codes that javac computed from the original names, so no case would ever match. A map's keys are literals
+     * and are relocated like the names.
+     */
+    enum Name { NONE, DATE, TIME, MICRO_TIME, NANO_TIME, TIMESTAMP, MICRO_TIMESTAMP, NANO_TIMESTAMP, DECIMAL,
+        ZONED_TIMESTAMP, JSON, UUID, OTHER }
+
+    private static final Map<String, Name> NAMES = Map.ofEntries(
+            Map.entry("", Name.NONE),
+            Map.entry("io.debezium.time.Date", Name.DATE),
+            Map.entry("org.apache.kafka.connect.data.Date", Name.DATE),
+            Map.entry("io.debezium.time.Time", Name.TIME),
+            Map.entry("org.apache.kafka.connect.data.Time", Name.TIME),
+            Map.entry("io.debezium.time.MicroTime", Name.MICRO_TIME),
+            Map.entry("io.debezium.time.NanoTime", Name.NANO_TIME),
+            Map.entry("io.debezium.time.Timestamp", Name.TIMESTAMP),
+            Map.entry("org.apache.kafka.connect.data.Timestamp", Name.TIMESTAMP),
+            Map.entry("io.debezium.time.MicroTimestamp", Name.MICRO_TIMESTAMP),
+            Map.entry("io.debezium.time.NanoTimestamp", Name.NANO_TIMESTAMP),
+            Map.entry("org.apache.kafka.connect.data.Decimal", Name.DECIMAL),
+            Map.entry("io.debezium.time.ZonedTimestamp", Name.ZONED_TIMESTAMP),
+            Map.entry("io.debezium.data.Json", Name.JSON),
+            Map.entry("io.debezium.data.Uuid", Name.UUID));
+
+    static Name name(String connectName) {
+        return NAMES.getOrDefault(connectName == null ? "" : connectName, Name.OTHER);
+    }
+
     /** null when the column schema is not one this plugin reads. */
     static LogicalType of(org.apache.kafka.connect.data.Schema s, LogicalType port) {
-        String n = s.name() == null ? "" : s.name();
+        Name n = name(s.name());
         Map<String, String> params = s.parameters() == null ? Map.of() : s.parameters();
         return switch (s.type()) {
             case BOOLEAN -> LogicalType.of(Kind.BOOLEAN);
             case INT8, INT16 -> LogicalType.of(Kind.INT);
             case INT32 -> switch (n) {
-                case "io.debezium.time.Date", "org.apache.kafka.connect.data.Date" -> LogicalType.of(Kind.DATE);
-                case "io.debezium.time.Time", "org.apache.kafka.connect.data.Time" -> LogicalType.temporal(Kind.TIME, 3);
-                case "" -> LogicalType.of(Kind.INT);
+                case DATE -> LogicalType.of(Kind.DATE);
+                case TIME -> LogicalType.temporal(Kind.TIME, 3);
+                case NONE -> LogicalType.of(Kind.INT);
                 default -> null;
             };
             case INT64 -> switch (n) {
-                case "io.debezium.time.MicroTime" -> LogicalType.temporal(Kind.TIME, 6);
-                case "io.debezium.time.NanoTime" -> LogicalType.temporal(Kind.TIME, 9);
-                case "io.debezium.time.Timestamp", "org.apache.kafka.connect.data.Timestamp" -> LogicalType.temporal(Kind.TIMESTAMP, 3);
-                case "io.debezium.time.MicroTimestamp" -> LogicalType.temporal(Kind.TIMESTAMP, 6);
-                case "io.debezium.time.NanoTimestamp" -> LogicalType.temporal(Kind.TIMESTAMP, 9);
-                case "" -> LogicalType.of(Kind.BIGINT);
+                case MICRO_TIME -> LogicalType.temporal(Kind.TIME, 6);
+                case NANO_TIME -> LogicalType.temporal(Kind.TIME, 9);
+                case TIMESTAMP -> LogicalType.temporal(Kind.TIMESTAMP, 3);
+                case MICRO_TIMESTAMP -> LogicalType.temporal(Kind.TIMESTAMP, 6);
+                case NANO_TIMESTAMP -> LogicalType.temporal(Kind.TIMESTAMP, 9);
+                case NONE -> LogicalType.of(Kind.BIGINT);
                 default -> null;
             };
             case FLOAT32 -> LogicalType.of(Kind.FLOAT);
             case FLOAT64 -> LogicalType.of(Kind.DOUBLE);
             case BYTES -> switch (n) {
-                case "org.apache.kafka.connect.data.Decimal" -> {
+                case DECIMAL -> {
                     int scale = Integer.parseInt(params.getOrDefault("scale", "0"));
                     String p = params.get("connect.decimal.precision");
                     int precision = p != null ? Integer.parseInt(p)
                             : port != null && port.kind() == Kind.DECIMAL ? port.precision() - port.scale() + scale : 38;
                     yield precision >= 1 && scale <= precision ? LogicalType.decimal(precision, scale) : null;
                 }
-                case "" -> LogicalType.of(Kind.BYTES);
+                case NONE -> LogicalType.of(Kind.BYTES);
                 default -> null;
             };
             case STRING -> switch (n) {
-                case "io.debezium.time.ZonedTimestamp" -> LogicalType.temporal(Kind.TIMESTAMP_LTZ, 0);   // precision not carried
-                case "io.debezium.data.Json" -> LogicalType.of(Kind.JSON);
-                case "io.debezium.data.Uuid" -> LogicalType.string(36);
-                case "" -> {
+                case ZONED_TIMESTAMP -> LogicalType.temporal(Kind.TIMESTAMP_LTZ, 0);   // precision not carried
+                case JSON -> LogicalType.of(Kind.JSON);
+                case UUID -> LogicalType.string(36);
+                case NONE -> {
                     String len = params.get(LENGTH);
                     if (len != null) {
                         long l = Long.parseLong(len);
