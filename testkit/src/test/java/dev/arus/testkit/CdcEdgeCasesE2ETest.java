@@ -168,6 +168,52 @@ class CdcEdgeCasesE2ETest {
         }
     }
 
+    /**
+     * Rolled back at the source: a whole transaction (also a large one, open across checkpoints), and a savepoint
+     * inside a transaction that commits. PostgreSQL decodes a transaction only at its commit, so nothing of the rolled
+     * back work may reach the target, and the committed rest of the savepoint transaction must.
+     */
+    @Test
+    void rolledBackWorkNeverReachesTheTarget() throws Exception {
+        String table = "ec_rollback";
+        table(table);
+        String query = "SELECT id, v FROM public." + table + " ORDER BY id";
+        Path log = work.resolve("ec-rollback.log");
+        Process p = arus(log, "run", pipeline("ec-rollback", table).toString(), "--checkpoints", work.resolve("chk-rb").toString());
+        try {
+            List<String> diff = converge(p, query, Duration.ofSeconds(90));
+            assertTrue(diff.isEmpty(), "snapshot " + diff + "\n" + Files.readString(log));
+            try (Connection c = pg("ec_src"); Statement st = c.createStatement()) {
+                c.setAutoCommit(false);
+                // a large transaction, open over several checkpoints, then rolled back
+                st.execute("UPDATE " + table + " SET v = 9");
+                st.execute("INSERT INTO " + table + " SELECT g, 9 FROM generate_series(10000, 30000) g");
+                st.execute("DELETE FROM " + table + " WHERE id <= 50");
+                Thread.sleep(6000);
+                c.rollback();
+                // a savepoint rolled back inside a transaction that commits
+                st.execute("UPDATE " + table + " SET v = 1 WHERE id = 1");
+                st.execute("SAVEPOINT s");
+                st.execute("UPDATE " + table + " SET v = 9 WHERE id = 2");
+                st.execute("INSERT INTO " + table + " VALUES (5000, 9)");
+                st.execute("DELETE FROM " + table + " WHERE id = 3");
+                st.execute("ROLLBACK TO SAVEPOINT s");
+                st.execute("UPDATE " + table + " SET v = 4 WHERE id = 4");
+                c.commit();
+            }
+            sql("ec_src", "INSERT INTO " + table + " VALUES (7000, 7)");
+            diff = converge(p, query, Duration.ofSeconds(90));
+            assertTrue(diff.isEmpty() && p.isAlive(), diff + "\n" + Files.readString(log));
+            try (Connection d = pg("ec_dst"); Statement st = d.createStatement();
+                 var rs = st.executeQuery("SELECT count(*) FILTER (WHERE v = 9), count(*) FROM " + table)) {
+                rs.next();
+                assertTrue(rs.getLong(1) == 0 && rs.getLong(2) == 201, "no rolled back value, 200 rows + 7000");
+            }
+        } finally {
+            p.destroyForcibly().waitFor();
+        }
+    }
+
     static long countIn(String db, String table) throws SQLException {
         try (Connection c = pg(db); Statement st = c.createStatement(); var rs = st.executeQuery("SELECT count(*) FROM " + table)) {
             rs.next();
