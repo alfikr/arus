@@ -22,6 +22,8 @@ import java.util.Map;
  *     nik: deterministic
  *     password: drop
  *     complaint: { mode: redact, patterns: [nik, card, email, phone] }
+ *     phone: { mode: scramble, keep_first: 4 } # fake value of the same type and shape
+ *     birth_date: { mode: scramble, shift_days: 90 }
  *   derive:                                  # expressions over plaintext (dev.arus.runtime.expr)
  *     card_bin: "SUBSTRING(card_number FROM 1 FOR 6)"
  * </pre>
@@ -29,21 +31,29 @@ import java.util.Map;
 public final class ProtectPlan implements Serializable {
     private static final long serialVersionUID = 1L;
 
-    /** A mark: mode {@code drop}, {@code redact} (with patterns) or one of the encryption modes. */
-    public record Rule(String mode, List<String> patterns) implements Serializable {
+    /**
+     * A mark: mode {@code drop}, {@code redact} (with patterns), {@code scramble} (with what it keeps) or one of the
+     * encryption modes. {@code shiftDays} 0 means the default.
+     */
+    public record Rule(String mode, List<String> patterns, int keepFirst, int keepLast, int shiftDays) implements Serializable {
         public Rule {
             patterns = patterns == null ? List.of() : List.copyOf(patterns);
         }
 
+        public Rule(String mode, List<String> patterns) { this(mode, patterns, 0, 0, 0); }
+
         static Rule of(String mode) { return new Rule(mode, List.of()); }
+
+        int shift() { return shiftDays <= 0 ? Scrambler.DEFAULT_SHIFT_DAYS : shiftDays; }
     }
 
-    static final byte COPY = 0, ENCRYPT = 1, REDACT = 2, DERIVE = 3;
+    static final byte COPY = 0, ENCRYPT = 1, REDACT = 2, DERIVE = 3, SCRAMBLE = 4;
 
     /** Per output field of one table: where it comes from and what happens to it. */
     record TablePlan(String name, String[] names, byte[] ops, int[] source, Protection.Mode[] modes,
                      LogicalType[] plainTypes, Derivation[] derivations, List<String>[] patterns,
-                     boolean pkProtected, int[] pkOut, boolean hashRecordId, LogicalType[] sourceTypes)
+                     boolean pkProtected, int[] pkOut, boolean hashRecordId, LogicalType[] sourceTypes,
+                     Scrambler[] scramblers)
             implements Serializable {}
 
     final String keyReference;
@@ -125,6 +135,7 @@ public final class ProtectPlan implements Serializable {
             List<LogicalType> plain = new ArrayList<>();
             List<Derivation> ders = new ArrayList<>();
             List<List<String>> pats = new ArrayList<>();
+            List<Scrambler> scr = new ArrayList<>();
             List<Schema.Field> fieldsOut = new ArrayList<>();
             boolean anyProtection = false;
             for (int i = 0; i < t.fields().size(); i++) {
@@ -137,6 +148,7 @@ public final class ProtectPlan implements Serializable {
                 boolean pk = t.primaryKey().contains(f.name());
                 if (r == null) {
                     names.add(f.name()); ops.add(COPY); src.add(i); modes.add(null); plain.add(null); ders.add(null); pats.add(null);
+                    scr.add(null);
                     fieldsOut.add(f);
                     continue;
                 }
@@ -146,11 +158,30 @@ public final class ProtectPlan implements Serializable {
                     continue;
                 }
                 Protection.Mode m = Protection.Mode.valueOf(r.mode().toUpperCase());
-                if (pk && !m.preservesEquality())
+                if (pk && m == Protection.Mode.SCRAMBLE)
+                    p.add(Problem.error(at, "primary key column " + t.name() + "." + f.name() + " cannot be scrambled: "
+                            + "two keys can scramble to the same value and their rows would merge; use deterministic or token"));
+                else if (pk && !m.preservesEquality())
                     p.add(Problem.error(at, "primary key column " + t.name() + "." + f.name() + " can only be deterministic "
                             + "or token: rows are matched by key, and " + r.mode() + " changes it on every write"));
                 names.add(f.name()); src.add(i); modes.add(m); plain.add(f.type()); ders.add(null);
-                if (m == Protection.Mode.REDACT) {
+                scr.add(null);
+                if (m == Protection.Mode.SCRAMBLE) {
+                    LogicalType.Kind k = f.type().kind();
+                    if (!Scrambler.supports(k))
+                        p.add(Problem.error(at, "scramble applies to text, INT, BIGINT, DECIMAL, DATE and timestamps; "
+                                + t.name() + "." + f.name() + " is " + f.type()));
+                    else if (Scrambler.temporal(k) && (r.keepFirst() > 0 || r.keepLast() > 0))
+                        p.add(Problem.error(at, "keep_first and keep_last apply to text and numbers; " + t.name() + "."
+                                + f.name() + " is " + f.type() + ", which scramble shifts by up to shift_days"));
+                    else if (!Scrambler.temporal(k) && r.shiftDays() > 0)
+                        p.add(Problem.error(at + ".shift_days", "shift_days applies to dates and timestamps; " + t.name()
+                                + "." + f.name() + " is " + f.type()));
+                    needsKey = true;
+                    ops.add(SCRAMBLE); pats.add(null);
+                    scr.set(scr.size() - 1, new Scrambler(r.keepFirst(), r.keepLast(), r.shift()));
+                    fieldsOut.add(new Schema.Field(f.name(), f.type(), f.nullable(), new Protection(m, f.type())));
+                } else if (m == Protection.Mode.REDACT) {
                     if (f.type().kind() != LogicalType.Kind.STRING && f.type().kind() != LogicalType.Kind.JSON)
                         p.add(Problem.error(at, "redact applies to text; " + t.name() + "." + f.name() + " is " + f.type()));
                     List<String> ps = r.patterns().isEmpty() ? Redactor.PATTERNS : r.patterns();
@@ -198,6 +229,7 @@ public final class ProtectPlan implements Serializable {
                 if (t.indexOf(dv.name()) >= 0)
                     p.add(Problem.error(at, "table " + t.name() + " already has a column " + dv.name()));
                 names.add(dv.name()); ops.add(DERIVE); src.add(-1); modes.add(null); plain.add(null); ders.add(dv); pats.add(null);
+                scr.add(null);
                 fieldsOut.add(new Schema.Field(dv.name(), dv.compiled().type, true));
                 anyProtection = true;
             }
@@ -216,7 +248,8 @@ public final class ProtectPlan implements Serializable {
                     src.stream().mapToInt(Integer::intValue).toArray(), modes.toArray(Protection.Mode[]::new),
                     plain.toArray(LogicalType[]::new), ders.toArray(Derivation[]::new), patArr, pkProtected, pkOut,
                     t.primaryKey().isEmpty() && anyProtection,
-                    t.fields().stream().map(Schema.Field::type).toArray(LogicalType[]::new)));
+                    t.fields().stream().map(Schema.Field::type).toArray(LogicalType[]::new),
+                    scr.toArray(Scrambler[]::new)));
         }
         if (hashNeedsKey(plans)) needsKey = true;
         deriveMiss.forEach((k, why) -> {
@@ -272,24 +305,40 @@ public final class ProtectPlan implements Serializable {
     static Rule rule(String at, Object v, List<Problem> p) {
         String mode;
         List<String> patterns = List.of();
+        int keepFirst = 0, keepLast = 0, shiftDays = 0;
         if (v instanceof String s) mode = s;
         else if (v instanceof Map<?, ?> m) {
             for (Object k : m.keySet())
-                if (!List.of("mode", "patterns").contains(String.valueOf(k))) p.add(Problem.error(at + "." + k, "unknown key"));
+                if (!List.of("mode", "patterns", "keep_first", "keep_last", "shift_days").contains(String.valueOf(k)))
+                    p.add(Problem.error(at + "." + k, "unknown key"));
             mode = m.get("mode") == null ? "randomized" : String.valueOf(m.get("mode"));
             Object ps = m.get("patterns");
             if (ps instanceof List<?> l) patterns = l.stream().map(String::valueOf).toList();
             else if (ps != null) p.add(Problem.error(at + ".patterns", "must be a list"));
+            keepFirst = count(at + ".keep_first", m.get("keep_first"), 0, 64, p);
+            keepLast = count(at + ".keep_last", m.get("keep_last"), 0, 64, p);
+            shiftDays = count(at + ".shift_days", m.get("shift_days"), 1, 36_500, p);
+            if (!mode.equals("scramble"))
+                for (String k : List.of("keep_first", "keep_last", "shift_days"))
+                    if (m.containsKey(k)) p.add(Problem.error(at + "." + k, k + " applies to mode scramble"));
         } else {
             p.add(Problem.error(at, "must be a mode or { mode: ..., patterns: [...] }"));
             return null;
         }
-        if (!List.of("randomized", "deterministic", "token", "redact", "drop").contains(mode)) {
-            p.add(Problem.error(at, "unknown mode " + mode + "; use randomized, deterministic, token, redact or drop"));
+        if (!List.of("randomized", "deterministic", "token", "redact", "scramble", "drop").contains(mode)) {
+            p.add(Problem.error(at, "unknown mode " + mode + "; use randomized, deterministic, token, redact, scramble or drop"));
             return null;
         }
         if (!patterns.isEmpty() && !mode.equals("redact")) p.add(Problem.error(at + ".patterns", "patterns apply to mode redact"));
-        return new Rule(mode, patterns);
+        return new Rule(mode, patterns, keepFirst, keepLast, shiftDays);
+    }
+
+    /** A whole number in [min, max], or 0 when absent. */
+    private static int count(String at, Object v, int min, int max, List<Problem> p) {
+        if (v == null) return 0;
+        if (v instanceof Integer i && i >= min && i <= max) return i;
+        p.add(Problem.error(at, "must be a whole number from " + min + " to " + max));
+        return 0;
     }
 
     /**
@@ -301,11 +350,20 @@ public final class ProtectPlan implements Serializable {
         if (catalog == null) return pipeline;
         String c = catalog.mode(), q = pipeline.mode();
         boolean ok = c.equals(q) || q.equals("drop")
-                || c.equals("redact") && List.of("randomized", "deterministic", "token").contains(q)
+                || c.equals("redact") && List.of("randomized", "deterministic", "token", "scramble").contains(q)
+                || c.equals("scramble") && List.of("token", "randomized").contains(q)
                 || c.equals("deterministic") && List.of("token", "randomized").contains(q);
         if (!ok) {
             p.add(Problem.error(at, "the catalog marks " + column + " as " + c + "; a pipeline may only tighten that "
-                    + "(redact → encryption, deterministic → token or randomized, any → drop), not change it to " + q));
+                    + "(redact → scramble or encryption, scramble → token or randomized, deterministic → token or "
+                    + "randomized, any → drop), not change it to " + q));
+            return catalog;
+        }
+        if (c.equals("scramble") && q.equals("scramble") && (pipeline.keepFirst() > catalog.keepFirst()
+                || pipeline.keepLast() > catalog.keepLast() || pipeline.shift() < catalog.shift())) {
+            p.add(Problem.error(at, "the catalog scrambles " + column + " keeping " + catalog.keepFirst() + " first and "
+                    + catalog.keepLast() + " last characters, shifting dates up to " + catalog.shift() + " days; a "
+                    + "pipeline may keep less and shift further, not keep more or shift less"));
             return catalog;
         }
         if (c.equals("redact") && q.equals("redact") && !pipeline.patterns().containsAll(catalog.patterns().isEmpty()

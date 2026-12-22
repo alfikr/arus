@@ -60,7 +60,7 @@ Ketiganya ditangani di M1.4. Risiko transaksi panjang terbukti nyata, lihat temu
 
 Modul baru `arus-runtime` berisi operator milik engine. Untuk saat ini isinya perlindungan field:
 
-- **Mode.** `randomized` memakai XChaCha20-Poly1305, `deterministic` memakai AES-256-SIV, dan `token` memakai HMAC-SHA256 (37 B). `redact` mengganti pola nik, card (Luhn), email, dan phone dengan penanda dan menghitung metrik `redact_matches_total{field, pattern}`. `drop` membuang field.
+- **Mode.** `randomized` memakai XChaCha20-Poly1305, `deterministic` memakai AES-256-SIV, dan `token` memakai HMAC-SHA256 (37 B). `redact` mengganti pola nik, card (Luhn), email, dan phone dengan penanda dan menghitung metrik `redact_matches_total{field, pattern}`. `drop` membuang field. `scramble` mengganti nilai dengan nilai palsu berkunci yang tipe dan bentuknya sama (teks per kelas karakter, digit angka, pergeseran tanggal), dengan `keep_first`, `keep_last`, dan `shift_days`; diuji end-to-end di `ScrambleE2ETest`.
 - **Kunci.** Tiap mode punya keyset Tink sendiri dalam satu secret. Isinya dibuat dengan `arus keygen` dan dirujuk lewat `protect.key: ${file:...}`. Kunci tidak pernah ada di definisi pipeline maupun job graph, karena operator membacanya di task.
 - **Associated data** adalah nama kolom. Ciphertext yang dipindah ke kolom lain gagal didekripsi, sedangkan kolom yang sama di dua tabel tetap bisa di-join.
 

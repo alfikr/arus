@@ -1,7 +1,6 @@
 package dev.arus.runtime.expr;
 
 import dev.arus.spi.LogicalType;
-import dev.arus.spi.Protection;
 import dev.arus.spi.Schema;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -251,7 +250,7 @@ public final class Expr {
                 throw new CompileError("unknown field " + name);
             }
             reads.add(name);
-            if (f.isProtected() && use != Use.DERIVE && f.protection().mode() != Protection.Mode.REDACT) {
+            if (f.isProtected() && use != Use.DERIVE && f.protection().mode().encrypted()) {
                 boolean ok = parent == null ? use == Use.MAP
                         : parent.getKind() == SqlKind.IS_NULL || parent.getKind() == SqlKind.IS_NOT_NULL;
                 if (!ok)

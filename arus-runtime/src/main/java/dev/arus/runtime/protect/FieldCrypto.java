@@ -24,7 +24,7 @@ public final class FieldCrypto {
                 case RANDOMIZED -> keys.randomized.encrypt(plain, ad);
                 case DETERMINISTIC -> keys.deterministic.encryptDeterministically(plain, ad);
                 case TOKEN -> keys.token.computeMac(concat(ad, plain));
-                case REDACT -> throw new IllegalArgumentException("redact is not encryption");
+                case REDACT, SCRAMBLE -> throw new IllegalArgumentException(mode + " is not encryption");
             };
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("protecting field " + field + " failed: " + e.getClass().getSimpleName());
@@ -52,6 +52,21 @@ public final class FieldCrypto {
             return keys.token.computeMac(concat(ad("\u0000record_id"), rowBytes));
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("record id hash failed: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * Block {@code counter} of the keyed stream that scrambles one value of one field: HMAC with the token key over
+     * field, plaintext and counter, without Tink's key prefix (which is the same for every value).
+     */
+    byte[] scrambleBlock(String field, LogicalType type, Object value, int counter) {
+        byte[] plain = PlainCodec.encode(type, value);
+        byte[] c = {(byte) (counter >>> 24), (byte) (counter >>> 16), (byte) (counter >>> 8), (byte) counter};
+        try {
+            byte[] mac = keys.token.computeMac(concat(ad("\u0000scramble:" + field), concat(c, plain)));
+            return java.util.Arrays.copyOfRange(mac, mac.length - 32, mac.length);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("scrambling field " + field + " failed: " + e.getClass().getSimpleName());
         }
     }
 

@@ -19,7 +19,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * The protect operator (spec §5.10 "Di mana enkripsi terjadi"): chained to the source, it encrypts, tokenizes,
- * redacts, drops and derives before a record is ever serialized, so plaintext of a protected field never crosses
+ * redacts, scrambles, drops and derives before a record is ever serialized, so plaintext of a protected field never crosses
  * the network, enters state or reaches a checkpoint. Record ids built from protected key columns are rebuilt from
  * the protected values.
  */
@@ -108,6 +108,11 @@ public final class ProtectFunction extends RichMapFunction<ArusRecord, ArusRecor
             out[i] = switch (t.ops()[i]) {
                 case ProtectPlan.COPY -> v;
                 case ProtectPlan.ENCRYPT -> crypto.protect(t.modes()[i], t.names()[i], t.plainTypes()[i], v);
+                case ProtectPlan.SCRAMBLE -> {
+                    String field = t.names()[i];
+                    LogicalType type = t.plainTypes()[i];
+                    yield t.scramblers()[i].scramble(type, v, c -> crypto.scrambleBlock(field, type, v, c));
+                }
                 case ProtectPlan.REDACT -> {
                     Redactor.Result res = redactors.get(t.name())[i].redact((String) v);
                     if (count) {
