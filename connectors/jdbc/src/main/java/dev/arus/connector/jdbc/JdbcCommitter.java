@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.time.Instant;
@@ -52,10 +53,20 @@ final class JdbcCommitter implements Committer<Changes> {
     private volatile long lagMs = -1;
     private final Counter skipped;
     private Connection conn;
-    private long nextPurge;
+    private long nextPurge, nextSpillPurge;
+    /** null: nothing is spilled ({@code max_buffered_rows: 0}). */
+    private final Spill spill;
+    private final Changes.Serializer serializer;
 
     JdbcCommitter(Map<String, Object> connection, List<TablePlan> plans, int batchSize, RecordDecryptor decryptor,
                   CommitMarks marks, String sessionSetup, MetricGroup metrics) {
+        this(connection, plans, batchSize, decryptor, marks, sessionSetup, metrics, null, null);
+    }
+
+    JdbcCommitter(Map<String, Object> connection, List<TablePlan> plans, int batchSize, RecordDecryptor decryptor,
+                  CommitMarks marks, String sessionSetup, MetricGroup metrics, Spill spill, Changes.Serializer serializer) {
+        this.spill = spill;
+        this.serializer = serializer;
         this.connection = connection;
         this.marks = marks;
         this.sessionSetup = sessionSetup;
@@ -91,88 +102,65 @@ final class JdbcCommitter implements Committer<Changes> {
     }
 
     /**
-     * Under {@code upsert} one row has one change in a committable, so statements are batched per statement text in
-     * any order. Under {@code ordered} they run in the committable's order: consecutive changes with the same
+     * Under {@code upsert} one row has one change in each part of a committable (each spilled batch, then the
+     * records), so statements are batched per statement text in any order within a part, and every batch runs at the
+     * end of a part. Under {@code ordered} they run in the committable's order: consecutive changes with the same
      * statement form a batch, and a batch runs before a change with another statement is added.
+     *
+     * Spilled batches are deleted in the same transaction. A committable whose batches are all gone was therefore
+     * applied before a restore and is skipped; one with some of them gone, or a batch short of rows, fails.
      */
     void apply(Changes changes) throws IOException {
-        List<ArusRecord> records = changes.records();
-        if (records.isEmpty()) return;
+        if (changes.size() == 0) return;
         boolean ordered = changes.id() != null;
         // a committable of write_mode ordered restored by a sink now in upsert: applied in order, without the marks
         boolean marked = ordered && marks != null;
         try {
             Connection c = connection();
-            Map<String, PreparedStatement> stmts = new HashMap<>();
+            Part part = new Part(c, ordered);
             try {
-                if (marked && applied(c, changes.id())) {
+                if (marked && applied(c, changes.id()) || spilledAlreadyApplied(c, changes)) {
                     c.rollback();
                     skipped.inc();
-                    LOG.info("committable {} ({} changes) was applied before the restore; skipped", changes.id(), records.size());
+                    LOG.info("committable {} ({} changes) was applied before the restore; skipped",
+                            changes.id() == null ? "" : changes.id(), changes.size());
                     return;
                 }
-                PreparedStatement last = null;
-                int n = 0;
-                long oldestChange = Long.MAX_VALUE;
                 decryptor.open();
-                for (ArusRecord wire : records) {
-                    // decrypt fields listed in decrypt only now, right before the write (spec §5.10)
-                    ArusRecord r = decryptor.decrypt(wire);
-                    TablePlan p = plans.get(r.table());
-                    if (p == null) throw new IOException("no target for table " + r.table());
-                    // rows written, per source operation; a delete under on_delete: ignore writes nothing
-                    if (r.op() != ArusRecord.Op.DELETE || p.deleteSql() != null || p.softDeleteSql() != null) rows.get(r.op()).inc();
-                    // snapshot rows carry the time they were read, not a commit time: no replication lag
-                    if (!r.snapshot() && r.committedAt() != ArusRecord.NO_TIME) oldestChange = Math.min(oldestChange, r.committedAt());
-                    if (r.op() == ArusRecord.Op.TRUNCATE) {
-                        // every change before it in the committable runs first, then the truncate, then the rest
-                        if (p.truncateSql() == null) continue;
-                        for (PreparedStatement ps : stmts.values()) ps.executeBatch();
-                        try (PreparedStatement ps = c.prepareStatement(p.truncateSql())) {
-                            if (p.softDeleteSql() != null) ps.setObject(1, OffsetDateTime.ofInstant(r.committedAt() == ArusRecord.NO_TIME
-                                    ? Instant.now() : Instant.ofEpochMilli(r.committedAt()), ZoneOffset.UTC));
-                            ps.executeUpdate();
+                for (Spill.Batch b : changes.spilled()) {
+                    int read = 0;
+                    try (PreparedStatement ps = c.prepareStatement(spill.select())) {
+                        while (read < b.rows()) {
+                            ps.setString(1, b.id());
+                            ps.setInt(2, read);
+                            ps.setInt(3, SPILL_PAGE);
+                            int page = 0;
+                            try (ResultSet rs = ps.executeQuery()) {
+                                while (rs.next()) {
+                                    if (rs.getInt(1) != read) throw new IOException("spilled batch " + b.id() + " misses change " + read);
+                                    part.add(serializer.read(rs.getBytes(2), changes.written()));
+                                    read++;
+                                    page++;
+                                }
+                            }
+                            if (page == 0) throw new IOException("spilled batch " + b.id() + " holds " + read + " of " + b.rows() + " changes");
                         }
-                        last = null;
-                        continue;
                     }
-                    if (r.op() == ArusRecord.Op.DELETE) {
-                        if (p.deleteSql() != null) {
-                            PreparedStatement ps = stmts.computeIfAbsent(p.deleteSql(), s -> prepare(c, s));
-                            last = runBefore(ordered, last, ps);
-                            bindKey(ps, p, r, 1);
-                            ps.addBatch();
-                            deletes.inc();
-                        } else if (p.softDeleteSql() != null) {
-                            PreparedStatement ps = stmts.computeIfAbsent(p.softDeleteSql(), s -> prepare(c, s));
-                            last = runBefore(ordered, last, ps);
-                            Instant at = r.committedAt() == ArusRecord.NO_TIME ? Instant.now() : Instant.ofEpochMilli(r.committedAt());
-                            ps.setObject(1, OffsetDateTime.ofInstant(at, ZoneOffset.UTC));
-                            bindKey(ps, p, r, 2);
-                            ps.addBatch();
-                            deletes.inc();
-                        }
-                    } else {
-                        PreparedStatement ps = stmts.computeIfAbsent(p.upsertSql(), s -> prepare(c, s));
-                        last = runBefore(ordered, last, ps);
-                        Object[] v = r.values();
-                        for (int i = 0; i < v.length; i++) bind(ps, i + 1, p.types()[i], v[i]);
-                        ps.addBatch();
-                        upserts.inc();
-                    }
-                    if (++n % batchSize == 0) {
-                        if (ordered) { if (last != null) last.executeBatch(); }
-                        else for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+                    part.end();
+                    try (PreparedStatement ps = c.prepareStatement(spill.delete())) {
+                        ps.setString(1, b.id());
+                        ps.executeUpdate();
                     }
                 }
-                if (ordered) { if (last != null) last.executeBatch(); }
-                else for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+                for (ArusRecord wire : changes.records()) part.add(wire);
+                part.end();
                 if (marked) mark(c, changes.id());
+                if (spill != null) purgeSpill(c);
                 c.commit();
                 transactions.inc();
-                if (oldestChange != Long.MAX_VALUE) lagMs = Math.max(0, System.currentTimeMillis() - oldestChange);
+                if (part.oldestChange != Long.MAX_VALUE) lagMs = Math.max(0, System.currentTimeMillis() - part.oldestChange);
             } finally {
-                for (PreparedStatement ps : stmts.values()) ps.close();
+                part.close();
             }
         } catch (Exception e) {
             rollbackQuietly();
@@ -180,9 +168,121 @@ final class JdbcCommitter implements Committer<Changes> {
             rejected.computeIfAbsent(reason, x -> metrics.addGroup("reason", x).counter("arus_sink_rejected_total")).inc();
             // The job fails over; the committable is restored with the checkpoint and committed again (spec §5.5).
             // Not chained to e: database messages quote row values, which may be decrypted fields (spec §5.10).
-            IOException io = new IOException("writing " + records.size() + " changes failed: " + SqlErrors.describe(e));
+            IOException io = new IOException("writing " + changes.size() + " changes failed: " + SqlErrors.describe(e));
             io.setStackTrace(e.getStackTrace());
             throw io;
+        }
+    }
+
+    static final int SPILL_PAGE = 1000;
+
+    /** True when every spilled batch of the committable is gone: a commit before the restore applied and deleted them. */
+    private boolean spilledAlreadyApplied(Connection c, Changes changes) throws SQLException, IOException {
+        if (changes.spilled().isEmpty()) return false;
+        if (spill == null) throw new IOException("a committable names spilled batches, and the sink has no spill table "
+                + "(max_buffered_rows is 0)");
+        int gone = 0;
+        try (PreparedStatement ps = c.prepareStatement(spill.count())) {
+            for (Spill.Batch b : changes.spilled()) {
+                ps.setString(1, b.id());
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    long n = rs.getLong(1);
+                    if (n == 0) gone++;
+                    else if (n != b.rows()) throw new IOException("spilled batch " + b.id() + " holds " + n + " of " + b.rows() + " changes");
+                }
+            }
+        }
+        if (gone == 0) return false;
+        if (gone == changes.spilled().size()) return true;
+        throw new IOException(gone + " of the " + changes.spilled().size() + " spilled batches of a committable are gone "
+                + "(purged after " + Spill.RETENTION_DAYS + " days, or deleted by hand)");
+    }
+
+    private void purgeSpill(Connection c) throws SQLException {
+        long now = System.currentTimeMillis();
+        if (now < nextSpillPurge) return;
+        try (PreparedStatement ps = c.prepareStatement(spill.purge())) {
+            ps.setLong(1, now - java.util.concurrent.TimeUnit.DAYS.toMillis(Spill.RETENTION_DAYS));
+            int n = ps.executeUpdate();
+            if (n > 0) LOG.info("purged {} spilled changes older than {} days: their checkpoints never completed", n, Spill.RETENTION_DAYS);
+        }
+        nextSpillPurge = now + java.util.concurrent.TimeUnit.HOURS.toMillis(1);
+    }
+
+    /** The statements of one transaction, fed one change at a time. */
+    private final class Part implements AutoCloseable {
+        final Connection c;
+        final boolean ordered;
+        final Map<String, PreparedStatement> stmts = new HashMap<>();
+        PreparedStatement last;
+        int n;
+        long oldestChange = Long.MAX_VALUE;
+
+        Part(Connection c, boolean ordered) {
+            this.c = c;
+            this.ordered = ordered;
+        }
+
+        void add(ArusRecord wire) throws IOException, SQLException {
+            // decrypt fields listed in decrypt only now, right before the write (spec §5.10)
+            ArusRecord r = decryptor.decrypt(wire);
+            TablePlan p = plans.get(r.table());
+            if (p == null) throw new IOException("no target for table " + r.table());
+            // rows written, per source operation; a delete under on_delete: ignore writes nothing
+            if (r.op() != ArusRecord.Op.DELETE || p.deleteSql() != null || p.softDeleteSql() != null) rows.get(r.op()).inc();
+            // snapshot rows carry the time they were read, not a commit time: no replication lag
+            if (!r.snapshot() && r.committedAt() != ArusRecord.NO_TIME) oldestChange = Math.min(oldestChange, r.committedAt());
+            if (r.op() == ArusRecord.Op.TRUNCATE) {
+                // every change before it runs first, then the truncate, then the rest
+                if (p.truncateSql() == null) return;
+                for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+                try (PreparedStatement ps = c.prepareStatement(p.truncateSql())) {
+                    if (p.softDeleteSql() != null) ps.setObject(1, OffsetDateTime.ofInstant(r.committedAt() == ArusRecord.NO_TIME
+                            ? Instant.now() : Instant.ofEpochMilli(r.committedAt()), ZoneOffset.UTC));
+                    ps.executeUpdate();
+                }
+                last = null;
+                return;
+            }
+            if (r.op() == ArusRecord.Op.DELETE) {
+                if (p.deleteSql() != null) {
+                    PreparedStatement ps = stmts.computeIfAbsent(p.deleteSql(), s -> prepare(c, s));
+                    last = runBefore(ordered, last, ps);
+                    bindKey(ps, p, r, 1);
+                    ps.addBatch();
+                    deletes.inc();
+                } else if (p.softDeleteSql() != null) {
+                    PreparedStatement ps = stmts.computeIfAbsent(p.softDeleteSql(), s -> prepare(c, s));
+                    last = runBefore(ordered, last, ps);
+                    Instant at = r.committedAt() == ArusRecord.NO_TIME ? Instant.now() : Instant.ofEpochMilli(r.committedAt());
+                    ps.setObject(1, OffsetDateTime.ofInstant(at, ZoneOffset.UTC));
+                    bindKey(ps, p, r, 2);
+                    ps.addBatch();
+                    deletes.inc();
+                }
+            } else {
+                PreparedStatement ps = stmts.computeIfAbsent(p.upsertSql(), s -> prepare(c, s));
+                last = runBefore(ordered, last, ps);
+                Object[] v = r.values();
+                for (int i = 0; i < v.length; i++) bind(ps, i + 1, p.types()[i], v[i]);
+                ps.addBatch();
+                upserts.inc();
+            }
+            if (++n % batchSize == 0) run();
+        }
+
+        private void run() throws SQLException {
+            if (ordered) { if (last != null) last.executeBatch(); }
+            else for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+        }
+
+        /** The end of a spilled batch or of the records: what is batched runs. */
+        void end() throws SQLException { run(); }
+
+        @Override
+        public void close() throws SQLException {
+            for (PreparedStatement ps : stmts.values()) ps.close();
         }
     }
 

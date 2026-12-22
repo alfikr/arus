@@ -60,7 +60,7 @@ Ketiganya ditangani di M1.4. Risiko transaksi panjang terbukti nyata, lihat temu
 
 Modul baru `arus-runtime` berisi operator milik engine. Untuk saat ini isinya perlindungan field:
 
-- **Mode.** `randomized` memakai XChaCha20-Poly1305, `deterministic` memakai AES-256-SIV, dan `token` memakai HMAC-SHA256 (37 B). `redact` mengganti pola nik, card (Luhn), email, dan phone dengan penanda dan menghitung metrik `redact_matches_total{field, pattern}`. `drop` membuang field.
+- **Mode.** `randomized` memakai XChaCha20-Poly1305, `deterministic` memakai AES-256-SIV, dan `token` memakai HMAC-SHA256 (37 B). `redact` mengganti pola nik, card (Luhn), email, dan phone dengan penanda dan menghitung metrik `redact_matches_total{field, pattern}`. `drop` membuang field. `scramble` mengganti nilai dengan nilai palsu berkunci yang tipe dan bentuknya sama (teks per kelas karakter, digit angka, pergeseran tanggal, daun JSON/jsonb dengan struktur tetap), dengan `keep_first`, `keep_last`, `shift_days`, dan `keys` untuk JSON; diuji end-to-end di `ScrambleE2ETest`.
 - **Kunci.** Tiap mode punya keyset Tink sendiri dalam satu secret. Isinya dibuat dengan `arus keygen` dan dirujuk lewat `protect.key: ${file:...}`. Kunci tidak pernah ada di definisi pipeline maupun job graph, karena operator membacanya di task.
 - **Associated data** adalah nama kolom. Ciphertext yang dipindah ke kolom lain gagal didekripsi, sedangkan kolom yang sama di dua tabel tetap bisa di-join.
 
@@ -264,6 +264,38 @@ Temuan:
    Ini mengubah perilaku pipeline yang sudah ada: truncate yang dulu diabaikan kini menghentikan pipeline sampai `on_truncate` dipilih.
 10. **`arus-job.jar` bisa basi pada build inkremental.** Shade di `arus-job` menggantikan artifact utama. Bila kelas modul itu tidak berubah, maven-jar-plugin tidak membuat ulang JAR, shade membaca JAR hasil shade sebelumnya, dan salinan lama kelas engine di dalamnya menang atas dependency yang baru dibangun. Ketahuan karena `DeployE2ETest` gagal sesudah `ArusRecord.Op.TRUNCATE` ditambahkan: cluster menjalankan SPI lama ("enum constant TRUNCATE does not exist"), padahal `arus.jar` sudah baru. Kini `maven-jar-plugin` di `arus-job` memakai `forceCreation`. Pelajaran untuk deploy: SPI di cluster ikut job (`arus-job.jar` sebagai user JAR), jadi konstanta enum baru di SPI butuh job dan plugin dari build yang sama.
 11. **`arus run` yang di-kill meninggalkan JAR RPC Flink (sekitar 20 MB) di `/tmp`.** Flink mengekstrak RPC system ke `io.tmp.dirs` setiap kali cluster lokal mulai dan baru menghapusnya saat cluster ditutup. Di tmpfs, sisa dari proses yang di-kill memenuhi memori (sebelumnya dibersihkan manual di antara run e2e). Kini setiap `arus run` memakai `io.tmp.dirs` sendiri, `<java.io.tmpdir>/arus-run-<pid>`. Saat mulai, direktori proses yang sudah tidak hidup dihapus, dan exit normal menghapus direktorinya sendiri.
+12. **Memori sink tidak terbatas saat snapshot tabel besar.** Writer JDBC menahan semua perubahan satu interval checkpoint di heap, lalu menyimpannya sebagai committable di checkpoint. Saat snapshot, itu semua baris yang dibaca dalam satu interval. Kini `max_buffered_rows` (bawaan 100.000 per subtask) membatasinya. Buffer yang penuh ditulis sebagai batch ke `spill_table` (bawaan `arus_spill`, dibuat sink bila belum ada) dalam bentuk wire, jadi field terlindungi tetap terlindungi. Committable hanya menyebut batch-nya. Sesudah checkpoint selesai, committer menerapkan batch berurutan, lalu sisa buffer, dan menghapus batch dalam transaksi yang sama. Tabel tujuan tetap tidak pernah mendahului state yang di-restore. Committable yang semua batch-nya sudah hilang dianggap sudah diterapkan sebelum restore dan dilewati. Batch dari checkpoint yang tidak selesai dihapus sesudah 30 hari. Format committable naik ke versi 4, dan committable versi 3 tetap terbaca.
+
+   Uji beban `LoadE2ETest`: tabel 50 kolom (teks, varchar, integer, bigint, numeric, timestamptz, date, boolean), dengan update, delete, dan insert selama snapshot. Kecil secara bawaan (60.000 baris, termasuk kill -9 sesudah ada batch yang di-spill) supaya ikut `e2e.sh`. Hasil di laptop pengembang (16 core, 12 GB RAM, sumber dan target di satu PostgreSQL dalam Docker), 2 juta baris (1,27 GB), parallelism 2, interval checkpoint 10 detik:
+
+   | Run | Heap | Hasil | Throughput | Catatan |
+   |---|---|---|---|---|
+   | `max_buffered_rows: 0` | 512 MB | OutOfMemoryError sekitar 22 detik sesudah mulai | — | perilaku lama |
+   | `max_buffered_rows: 20000` | 512 MB | target sama dengan sumber (jumlah baris dan checksum semua kolom) | 8.600 baris/detik (232 detik) | 87% baris di-spill; checkpoint terbesar 22 MB |
+   | sama, dengan kill -9 lalu restore | 512 MB | sama, tanpa batch yatim tersisa | 7.000 baris/detik (285 detik) | |
+   | `max_buffered_rows: 0`, interval 3 detik | 2,5 GB | sama | 10.800 baris/detik (185 detik) | puncak heap 2,49 GB, hampir habis |
+
+   Spill membuat heap 512 MB cukup dengan biaya sekitar 20% throughput. Throughput mutlaknya rendah (5–7 MB/detik). Penyebabnya belum diukur. Dugaan: sumber dan target berbagi satu PostgreSQL, upsert 50 kolom, dan commit yang menahan task selama transaksinya berjalan. Dengan laju ini, 500 GB (sekitar 500 juta baris 1 KB) butuh belasan jam. Slot menahan WAL sampai 4,3 GB selama run 2 juta baris, karena WAL tulisan target ikut terhitung (satu cluster).
+13. **Progres snapshot tidak terlihat.** Sebelumnya hanya ada jumlah baris yang ditulis sink, tanpa total, sehingga snapshot yang berjalan berjam-jam tidak bisa dibaca persennya.
+   - Kini enumerator `arus.cdc-postgres` dibungkus (`MeteredSource.Tracked`). Semua panggilan diteruskan tanpa diubah. State enumerator dari checkpoint yang sudah selesai dan dari restore diteruskan ke `SnapshotTracker`.
+   - Progres adalah chunk selesai dibagi chunk tabel (§5.6 "Progres snapshot"). Untuk tabel yang belum selesai dibagi, totalnya ditaksir dari `reltuples`.
+   - Metriknya `arus_snapshot_*` di JobManager. CLI membacanya lewat REST API Flink, `jm-operator-metrics`, baik untuk MiniCluster lokal (REST di loopback, port bebas) maupun cluster (`arus status`).
+   - Event `arus.snapshot.progress` dan `arus.snapshot.completed` ditulis ke stdout, dan dengan `--events FILE` sebagai baris JSON dalam amplop §11.2. Event monitor slot kini lewat jalur yang sama.
+   - Ditemukan saat uji: reporter Flink mengganti titik di nama tabel menjadi `_`, jadi CLI memetakan nama balik memakai daftar tabel pipeline.
+   - Ditemukan saat uji: field `transient` dengan nilai awal -1 menjadi 0 setelah deserialisasi di JobManager, sehingga ETA dihitung sejak epoch. Unit test sekarang mengujinya lewat serialisasi.
+   - `LoadE2ETest` memeriksa bahwa:
+     - persen tidak pernah mundur, juga melewati kill -9 dan restore;
+     - ada ETA;
+     - `completed` datang sekali dengan semua chunk selesai;
+     - gauge Prometheus menunjukkan 100.
+   - Run 2 juta baris (100 chunk, interval checkpoint 10 detik, kill -9 pada 43%, sekitar 4,5 menit):
+     - event muncul setiap ±5% dan tidak pernah mundur;
+     - sebelum kill, pada 8% ETA-nya 140 detik, dan sisa waktu yang sebenarnya sekitar 135 detik ditambah jeda kill dan restore;
+     - sesudah restore, ETA belum diketahui pada bacaan pertama, lalu terlalu besar sekali (463 detik) karena run baru mulai lambat, lalu menyatu: pada 65% ETA-nya 91 detik, sebenarnya 72 detik.
+   - `DeployE2ETest` memeriksa `arus status` di cluster, termasuk job yang di-restore dari savepoint setelah snapshot selesai (100%, jumlah chunk tidak lagi diketahui).
+14. **`CREATE TABLE IF NOT EXISTS` tidak aman terhadap start bersamaan.** Dua pipeline dengan target yang sama dan mulai bersamaan saling bertabrakan saat membuat `arus_spill`. Yang kalah gagal start dengan `duplicate key value violates unique constraint "pg_type_typname_nsp_index"`. Ini terlihat di `OperationsE2ETest.schemaChangesAtTheSource`. `arus_commits` (`write_mode: ordered`) punya celah yang sama.
+   - Reproduksi: 8 koneksi membuat tabel yang sama serentak, 20 putaran. Hasilnya 140 dari 160 gagal.
+   - Kini kedua tabel dibuat lewat `createIfAbsent`. Bila terjadi bentrokan (SQLSTATE `23505`/`42P07`, MySQL 1050), perintahnya diulang sekali. Hasil reproduksi yang sama: 0 dari 160 gagal.
 
 ## Struktur repo
 

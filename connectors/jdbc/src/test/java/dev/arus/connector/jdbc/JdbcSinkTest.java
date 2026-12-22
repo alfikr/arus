@@ -65,6 +65,85 @@ class JdbcSinkTest {
         assertNull(ser.deserialize(3, ser.serialize(u)).id());
     }
 
+    /** Keeps what would go to the spill table. */
+    static final class MemorySpill implements SpillWriter {
+        final java.util.Map<String, List<ArusRecord>> batches = new java.util.LinkedHashMap<>();
+
+        @Override
+        public Spill.Batch spill(List<ArusRecord> changes) {
+            String id = "b" + batches.size();
+            batches.put(id, List.copyOf(changes));
+            return new Spill.Batch(id, changes.size());
+        }
+    }
+
+    static TablePlan plan() {
+        return new TablePlan("public.t", "public.t", "u", "d", null,
+                new LogicalType[]{LogicalType.of(Kind.BIGINT), LogicalType.string(20)}, new int[]{0});
+    }
+
+    @Test
+    void aFullBufferIsSpilledAndTheCommittableNamesItsBatchesInOrder() throws Exception {
+        MemorySpill spill = new MemorySpill();
+        org.apache.flink.metrics.SimpleCounter spilled = new org.apache.flink.metrics.SimpleCounter();
+        JdbcWriter w = new JdbcWriter(List.of(plan()), false, "fail", 3, spill, spilled);
+        w.write(rec(1L, "a"), null);
+        w.write(rec(2L, "b"), null);
+        w.write(rec(1L, "a2"), null);      // same row: still two in the buffer
+        assertEquals(2, w.buffered());
+        w.write(rec(3L, "c"), null);       // three: spilled
+        assertEquals(0, w.buffered());
+        w.write(rec(1L, "a3"), null);      // a later change of a spilled row
+        for (long id = 4; id <= 6; id++) w.write(rec(id, "x"), null);
+        w.write(rec(7L, "y"), null);
+        Changes c = w.prepareCommit().iterator().next();
+        assertEquals(List.of(new Spill.Batch("b0", 3), new Spill.Batch("b1", 3)), c.spilled());
+        assertEquals(List.of("a2", "b", "c"), spill.batches.get("b0").stream().map(r -> r.value(1)).toList());
+        assertEquals(List.of("a3", "x", "x"), spill.batches.get("b1").stream().map(r -> r.value(1)).toList());
+        assertEquals(List.of("x", "y"), c.records().stream().map(r -> r.value(1)).toList());
+        assertEquals(8, c.size());
+        assertEquals(6, spilled.getCount());
+        assertTrue(w.prepareCommit().isEmpty(), "the batches belong to one committable");
+
+        // ordered: every change, spilled in arrival order
+        MemorySpill os = new MemorySpill();
+        JdbcWriter o = new JdbcWriter(List.of(plan()), true, "fail", 2, os, new org.apache.flink.metrics.SimpleCounter());
+        o.write(rec(1L, "a"), null);
+        o.write(rec(1L, "b"), null);
+        o.write(rec(1L, "c"), null);
+        Changes oc = o.prepareCommit().iterator().next();
+        assertNotNull(oc.id());
+        assertEquals(List.of("a", "b"), os.batches.get("b0").stream().map(r -> r.value(1)).toList());
+        assertEquals(List.of("c"), oc.records().stream().map(r -> r.value(1)).toList());
+
+        // a batch only: still a committable
+        JdbcWriter only = new JdbcWriter(List.of(plan()), false, "fail", 1, new MemorySpill(), new org.apache.flink.metrics.SimpleCounter());
+        only.write(rec(1L, "a"), null);
+        assertEquals(1, only.prepareCommit().iterator().next().spilled().size());
+    }
+
+    @Test
+    void spilledBatchesSurviveTheCheckpointAndAreReadInTheCurrentSchema() throws IOException {
+        Changes.Serializer old = new Changes.Serializer(schema(false)), now = new Changes.Serializer(schema(true));
+        Changes c = new Changes(null, List.of(rec(1L, "a")), List.of(new Spill.Batch("b0", 4), new Spill.Batch("b1", 2)), null);
+        Changes same = old.deserialize(4, old.serialize(c));
+        assertEquals(c.spilled(), same.spilled());
+        assertNull(same.written());
+        byte[] row = old.write(rec(9L, "z"));
+        assertArrayEquals(new Object[]{9L, "z"}, old.read(row, same.written()).values());
+
+        // a column added since: the committable carries the schema its batches were written with
+        Changes evolved = now.deserialize(4, old.serialize(c));
+        assertEquals(schema(false), evolved.written());
+        assertArrayEquals(new Object[]{9L, "z", null}, now.read(row, evolved.written()).values());
+
+        // version 3 had no batches: the same bytes without the count at the end
+        byte[] v4 = old.serialize(new Changes(List.of(rec(1L, "a"))));
+        Changes v3 = old.deserialize(3, java.util.Arrays.copyOf(v4, v4.length - 4));
+        assertTrue(v3.spilled().isEmpty());
+        assertEquals("a", v3.records().get(0).value(1));
+    }
+
     @Test
     void truncateDropsTheTablesPendingRowsAndPrecedesTheRest() throws Exception {
         TablePlan plan = new TablePlan("public.t", "public.t", "u", "d", null, "DELETE FROM t",

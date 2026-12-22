@@ -254,6 +254,18 @@ source:
 - Ambang `warn`/`critical` per source (contoh di atas) menerbitkan event `arus.source.slot_lagging` dan tampil di UI pipeline. Pengawasan ini dideklarasikan plugin sebagai monitor `slot_lag` (§5.7).
 - Dokumentasi pemasangan menyarankan `max_slot_wal_keep_size` di database sebagai pengaman terakhir. Bila batas itu terlewati, slot dinyatakan hilang (`wal_status = lost`): pipeline WAJIB berhenti dengan status `SOURCE_LOST` dan memerlukan snapshot ulang. Pipeline tidak boleh melanjutkan diam-diam dengan celah data.
 
+**Progres snapshot.** Snapshot tabel besar bisa berjalan berjam-jam, jadi pemakai perlu tahu seberapa jauh snapshot itu dan kapan selesai.
+- Progres dihitung per chunk: chunk yang sudah selesai dibaca dibagi jumlah chunk tabel. Angka itu diambil dari state enumerator pada checkpoint yang **sudah selesai**. Karena itu:
+  - progres tidak mundur setelah restore;
+  - baris dari chunk yang dihitung selesai sudah di-commit di tujuan.
+- Jumlah chunk baru pasti sesudah tabel selesai dibagi. Flink CDC membagi tabel dengan key numerik yang merata sekaligus, dan tabel lain satu chunk demi satu chunk selama snapshot berjalan. Sampai tabel selesai dibagi, totalnya ditaksir dari `pg_class.reltuples` dibagi `chunk_size`, dan selalu paling sedikit satu di atas chunk yang sudah diketahui. Tabel yang belum pernah di-`ANALYZE` tidak punya taksiran; `probe` memperingatkannya (`row_estimates`).
+- 100% hanya setelah enumerator menyatakan snapshot selesai, yaitu satu checkpoint sesudah chunk terakhir dibaca.
+- Sisa waktu (ETA) adalah chunk yang tersisa dibagi laju chunk selesai pada run ini. Nilainya belum diketahui sampai checkpoint kedua run itu.
+- Metrik enumerator di JobManager, total dan per tabel (label `table`): `arus_snapshot_percent`, `arus_snapshot_chunks_finished`, `arus_snapshot_chunks_total`, `arus_snapshot_eta_seconds` (-1 bila belum diketahui), `arus_snapshot_done`. Reporter Flink mengganti titik, spasi, koma, dan titik dua di nama tabel menjadi `_` (mis. `table="public_orders"`), seperti pada `job_name`. Event memakai nama tabel aslinya.
+- Control plane membaca metrik itu lewat REST API Flink. Ia menerbitkan `arus.snapshot.progress` pada bacaan pertama dan setiap kali persen melewati kelipatan langkahnya (bawaan 10%), lalu `arus.snapshot.completed` sekali di akhir. Untuk sekarang, CLI mengambil peran control plane:
+  - `arus run --events FILE --progress-interval S --progress-step P` menulis event sebagai baris JSON ke `FILE`, dengan amplop §11.2;
+  - `arus status` menampilkan progres job yang berjalan di cluster.
+
 
 ### 5.7 Plugin connector
 Semua source dan sink, termasuk yang bawaan (`kafka`, `cdc`, `file`, `jdbc`, …), adalah **plugin connector** dengan kontrak yang sama. Connector bawaan hanya plugin yang ikut dikirim bersama engine. Bagian ini mengatur source dan sink; plugin node transform memakai mekanisme yang sama dan diatur kemudian (Lampiran D.11).
@@ -379,6 +391,8 @@ sink:
   schema_change: fail                 # fail | evolve | ignore
   write_mode: upsert                  # upsert | ordered (arus.jdbc)
   foreign_keys: enforce               # enforce | ignore (arus.jdbc)
+  max_buffered_rows: 100000           # perubahan per subtask di memori; 0: tanpa batas (arus.jdbc)
+  spill_table: arus_spill             # tempat buffer yang penuh sampai checkpoint-nya selesai (arus.jdbc)
 ```
 
 **Apa yang tidak berlaku.**
@@ -410,6 +424,16 @@ sink:
 **Snapshot.** Sink upsert tidak bergantung pada urutan baris snapshot. Flink CDC menormalkan perubahan selama chunk dibaca per primary key, sehingga setiap baris berakhir di nilai terbarunya.
 - Sink WAJIB berkapabilitas `idempotent_upsert` atau `exactly_once` (§5.7).
 - Sink *append* (mis. file atau Kafka tanpa key) BOLEH dipakai, tetapi editor WAJIB menyatakan bahwa baris snapshot tiba tidak berurutan waktu dan bisa bercampur dengan perubahan yang terjadi selama snapshot (temuan spike, Lampiran D.10).
+
+**Memori sink.** Sink yang menulis sesudah checkpoint selesai menahan perubahan satu interval checkpoint. Saat snapshot, itu semua baris yang dibaca dalam satu interval, yang tidak dibatasi apa pun selain kecepatan source.
+- Sink seperti itu WAJIB membatasi memorinya dan TIDAK BOLEH menulis ke tabel tujuan sebelum checkpoint selesai untuk melakukannya.
+- `arus.jdbc` membatasi buffer per subtask dengan `max_buffered_rows` (bawaan 100.000):
+  - Buffer yang penuh ditulis sebagai satu batch ke `spill_table` di tujuan dan di-commit. Batch itu dibuat sink bila belum ada, dan field terlindungi tetap dalam bentuk terlindungi.
+  - Committable hanya menyebut id batch dan jumlah barisnya.
+  - Sesudah checkpoint selesai, committer menerapkan batch-batch itu berurutan, lalu sisa buffer, lalu menghapus batch-nya, semua dalam satu transaksi.
+  - Batch yang semuanya sudah hilang berarti committable itu sudah diterapkan sebelum restore, jadi dilewati. Batch yang hilang sebagian atau kurang baris adalah galat.
+  - Batch dari checkpoint yang tidak pernah selesai tidak pernah diterapkan, dan dihapus sesudah 30 hari.
+  - Harganya: perubahan yang di-spill ditulis dua kali ke tujuan.
 
 **Perubahan schema di sumber.** `schema_change` menentukan reaksi pipeline:
 - `fail` (bawaan): pipeline berhenti dengan status `SCHEMA_CHANGED`. Pemakai membuat versi pipeline baru, yang di-deploy lewat savepoint, sehingga posisi source tidak hilang.
@@ -514,6 +538,10 @@ source:
       phone:       { mode: token }         # tidak pernah didekripsi
       password:    { mode: drop }
       complaint:   { mode: redact, patterns: [nik, card, email, phone] }   # teks bebas
+      full_name:   { mode: scramble }                    # nilai palsu, tipe dan bentuk tetap
+      mobile:      { mode: scramble, keep_first: 4 }
+      birth_date:  { mode: scramble, shift_days: 90 }
+      profile:     { mode: scramble, keys: [nik, email] }  # jsonb: hanya nilai di bawah key ini
     derive:                                # dihitung dari plaintext sebelum enkripsi
       card_bin: "SUBSTRING(card_number FROM 1 FOR 6)"
 sink:
@@ -529,6 +557,7 @@ sink:
 | `deterministic` | AES-SIV: nilai sama menghasilkan ciphertext sama, dan bisa didekripsi | seperti `randomized`, ditambah cek kesamaan, `subject_key`, key `context_dispatch`, dedup, join |
 | `token` | HMAC-SHA256: nilai sama menghasilkan token sama, ukuran tetap 37 B, **tidak bisa didekripsi** | seperti `deterministic`, kecuali `decrypt`; sink selalu menerima token |
 | `redact` | teks bebas dengan pola PII diganti penanda (`[NIK]`, `[CARD]`, `[EMAIL]`, `[PHONE]`) | seperti field biasa, termasuk dibaca model teks; lihat **Redaksi** di bawah |
+| `scramble` | nilai palsu dengan tipe dan bentuk yang sama (HMAC berkunci): nilai sama menghasilkan nilai palsu sama, **tidak bisa dikembalikan** | seperti field biasa; untuk data uji, salinan dev/staging, dan analitik yang tidak butuh nilai asli; lihat **Scramble** di bawah |
 | `drop` | field dibuang | tidak ada; field tidak pernah masuk pipeline |
 
 `deterministic` dan `token` membocorkan kesamaan nilai (dua record dengan NIK sama terlihat sama). Karena itu keduanya harus dipilih eksplisit per field. Pilih `token` bila field cukup dicocokkan dan tidak perlu dibaca kembali di sink mana pun.
@@ -541,13 +570,24 @@ AES-GCM dengan nonce acak 96 bit tidak dipakai untuk `randomized`: batasnya ±2�
 - **Redaksi bersifat upaya terbaik.** Pola tidak menangkap semua bentuk (NIK yang ditulis terpisah spasi, nomor yang dieja dengan kata). Field `redact` TIDAK BOLEH dianggap setara field terenkripsi: ia boleh masuk dataset dan signal store sebagai teks.
 - Control plane menjalankan audit sampel berkala atas nilai hasil redaksi dengan detektor yang lebih luas. Temuan dilaporkan ke pemilik katalog dan menjadi dasar menambah pola. Jumlah penggantian per pola dihitung di metrik `redact_matches_total{field, pattern}`.
 
+**Scramble.** Masking untuk salinan data yang tetap harus terlihat dan berperilaku seperti data asli, mis. database staging, data uji, atau demo. Tipe kolom tidak berubah, sehingga target memakai tipe kolom yang sama dengan sumber (bukan `bytea`).
+- Teks: setiap digit diganti digit, setiap huruf diganti huruf dengan kapitalisasi sama, dan spasi serta tanda baca tetap. Email tetap berbentuk email, nomor telepon tetap berbentuk nomor telepon, dan panjangnya (dalam karakter) tidak berubah, sehingga tetap muat di `varchar(n)`.
+- `INT`, `BIGINT`, `DECIMAL`: digit diganti; tanda, jumlah digit, dan skala tetap; digit pertama tetap bukan nol.
+- `DATE`, `TIMESTAMP`, `TIMESTAMP_LTZ`: digeser 1 sampai `shift_days` hari (bawaan 30) maju atau mundur; jam tetap.
+- `JSON` (mis. `jsonb`): struktur, nama key, boolean, dan null tetap. Setiap daun teks dan angka di-scramble seperti di atas, masing-masing sendiri, sehingga email yang sama ter-scramble sama di dokumen mana pun. Daun teks berbentuk tanggal ISO (`1990-05-15`, boleh diikuti jam) digeser seperti tanggal, supaya tetap tanggal yang sah. Dengan `keys: [..]`, hanya nilai di bawah key itu (di kedalaman mana pun, beserta seluruh isinya) yang di-scramble; sisanya tetap.
+- Tipe lain (`BOOLEAN`, `FLOAT`, `DOUBLE`, `BYTES`, `TIME`) ditolak compiler.
+- `keep_first` dan `keep_last` membiarkan sejumlah huruf/digit di awal atau akhir apa adanya, mis. BIN kartu atau empat digit terakhir. Tanda baca tidak dihitung, jadi `keep_last: 4` pada `4111-1111-1111-1234` menyisakan `1234`. Bila yang disisakan lebih dari setengah huruf/digit nilai itu, tidak ada yang disisakan, supaya nilai pendek tidak terbuka utuh.
+- Deterministik dan berkunci: HMAC-SHA256 dengan kunci `token` atas nama kolom dan nilainya. Nilai sama di kolom sama selalu menghasilkan nilai palsu sama, jadi update CDC, pengulangan, dan join antar-tabel atas kolom itu tetap cocok. Tanpa kunci, nilai palsu tidak memberi tahu apa pun tentang nilai asli. Rotasi kunci `token` mengubah semua nilai palsu, seperti token.
+- **Tidak satu-satu.** Dua nilai berbeda bisa menghasilkan nilai palsu yang sama, terutama nilai pendek. Karena itu kolom primary key tidak boleh di-`scramble` (compiler menolak; pakai `deterministic` atau `token`), dan constraint `UNIQUE` di target atas kolom ter-scramble bisa dilanggar.
+- Bentuk dan sebagian nilai (`keep_*`, tanggal ±`shift_days`) tetap terbuka. `scramble` lebih kuat dari `redact` tetapi lebih lemah dari mode enkripsi, dan tidak bisa di-`decrypt`.
+
 **Di mana enkripsi terjadi.** Runtime Arus membungkus output plugin source dan melindungi field di **operator yang sama**, sebelum record diserialisasi. Dengan begitu plaintext tidak pernah menyeberang jaringan antar-operator dan tidak pernah masuk state atau checkpoint.
 - Kode plugin source sendiri tetap melihat plaintext. Itu tidak bisa dihindari, dan karena itu hanya admin yang boleh memasang plugin (§5.7).
 - Schema port menandai field terlindungi beserta modenya, sehingga compiler dan editor tahu field itu bukan data yang bisa dibaca.
 
 **Siapa yang menandai.** Field sensitif ditandai di **katalog schema per sumber** (tabel atau topik) yang dikelola control plane, bukan per pipeline. Dengan begitu tidak ada pipeline baru yang lupa menandainya.
 - Setiap pipeline yang membaca sumber itu mewarisi tanda dan modenya.
-- `protect.fields` di pipeline hanya boleh **menambah** field atau **memperketat** mode (`redact` → mode enkripsi apa pun, `deterministic` → `token`, `deterministic` → `randomized`, mode apa pun → `drop`). Menghapus tanda atau melonggarkan mode di pipeline ditolak compiler.
+- `protect.fields` di pipeline hanya boleh **menambah** field atau **memperketat** mode (`redact` → `scramble` atau mode enkripsi apa pun, `scramble` → `token` atau `randomized`, `deterministic` → `token`, `deterministic` → `randomized`, mode apa pun → `drop`). `scramble` di atas `scramble` katalog hanya boleh menyisakan lebih sedikit (`keep_first`, `keep_last`), menggeser lebih jauh (`shift_days`), dan menambah `keys` (atau menghapus `keys` agar semua daun JSON di-scramble). Menghapus tanda atau melonggarkan mode di pipeline ditolak compiler.
 - Mengubah tanda di katalog membutuhkan peran khusus (§12) dan diaudit, seperti `decrypt`.
 - Kolom baru yang muncul dari perubahan schema sumber dan belum ditinjau di katalog ditandai `unreviewed`. Editor memperingatkan sampai kolom itu ditinjau.
 
@@ -976,6 +1016,8 @@ Aturan:
 | `arus.signal.evaluated` | (opsional, via sink) Evaluation Result |
 | `arus.plugin.installed` | plugin versi baru dipasang |
 | `arus.source.<monitor>` | monitor connector melewati ambang (mis. `arus.source.slot_lagging`, §5.6) |
+| `arus.snapshot.progress` | persen snapshot melewati kelipatan langkahnya; `data`: `percent`, `chunks_finished`, `chunks_total`, `eta_seconds`, `tables` (§5.6) |
+| `arus.snapshot.completed` | snapshot selesai dan barisnya sudah di-commit (§5.6) |
 
 Amplop event: `id, type, source, time, subject, contract_version, data`.
 

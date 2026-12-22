@@ -11,6 +11,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.flink.api.connector.sink2.CommittingSinkWriter;
+import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.SimpleCounter;
 
 /**
  * Collects the changes between two checkpoints; at the barrier they become one committable, which
@@ -27,6 +29,11 @@ import org.apache.flink.api.connector.sink2.CommittingSinkWriter;
  * A truncate ({@code on_truncate}): {@code fail} stops the pipeline, {@code ignore} drops it, {@code delete} keeps it
  * as a change of its own. Under {@code upsert} the table's pending rows are dropped first, so every row of the table
  * that follows it in the committable came after it at the source; the committer runs it before those.
+ *
+ * {@code max_buffered_rows} bounds the changes held in memory: when the buffer reaches it, the writer writes the
+ * buffer to the spill table as one batch ({@link Spill}) and starts an empty one. The committable names the batches
+ * in order, then holds the buffer of the moment of the barrier. Under {@code upsert} a row then has at most one change
+ * per batch and one in the buffer, applied in that order. 0: no bound, nothing is spilled.
  */
 final class JdbcWriter implements CommittingSinkWriter<ArusRecord, Changes> {
     private final Map<String, TablePlan> plans = new HashMap<>();
@@ -34,14 +41,29 @@ final class JdbcWriter implements CommittingSinkWriter<ArusRecord, Changes> {
     private final LinkedHashMap<String, ArusRecord> pending = new LinkedHashMap<>();
     private final List<ArusRecord> log = new ArrayList<>();
     private final String onTruncate;
+    private final int maxBuffered;
+    private final SpillWriter spiller;
+    private final Counter spilledRows;
+    private final List<Spill.Batch> spilled = new ArrayList<>();
 
     JdbcWriter(List<TablePlan> plans, boolean ordered) { this(plans, ordered, "fail"); }
 
     JdbcWriter(List<TablePlan> plans, boolean ordered, String onTruncate) {
+        this(plans, ordered, onTruncate, 0, null, new SimpleCounter());
+    }
+
+    JdbcWriter(List<TablePlan> plans, boolean ordered, String onTruncate, int maxBuffered, SpillWriter spiller,
+               Counter spilledRows) {
         for (TablePlan p : plans) this.plans.put(p.source(), p);
         this.ordered = ordered;
         this.onTruncate = onTruncate;
+        this.maxBuffered = spiller == null ? 0 : maxBuffered;
+        this.spiller = spiller;
+        this.spilledRows = spilledRows;
     }
+
+    /** Changes held in memory now. */
+    int buffered() { return ordered ? log.size() : pending.size(); }
 
     @Override
     public void write(ArusRecord r, Context context) throws IOException {
@@ -55,6 +77,7 @@ final class JdbcWriter implements CommittingSinkWriter<ArusRecord, Changes> {
                         String prefix = r.table() + '\u0001';
                         pending.keySet().removeIf(k -> k.startsWith(prefix) || k.equals(r.table() + '\u0002'));
                         pending.put(r.table() + '\u0002', r);
+                        spillIfFull();
                         return;
                     }
                 }
@@ -64,6 +87,16 @@ final class JdbcWriter implements CommittingSinkWriter<ArusRecord, Changes> {
         }
         if (ordered) log.add(r);
         else pending.put(key(p, r), r);
+        spillIfFull();
+    }
+
+    private void spillIfFull() throws IOException {
+        if (maxBuffered == 0 || buffered() < maxBuffered) return;
+        List<ArusRecord> changes = ordered ? log : new ArrayList<>(pending.values());
+        spilled.add(spiller.spill(changes));
+        spilledRows.inc(changes.size());
+        log.clear();
+        pending.clear();
     }
 
     private static String key(TablePlan p, ArusRecord r) {
@@ -77,18 +110,17 @@ final class JdbcWriter implements CommittingSinkWriter<ArusRecord, Changes> {
 
     @Override
     public Collection<Changes> prepareCommit() {
-        if (ordered) {
-            if (log.isEmpty()) return List.of();
-            Changes c = new Changes(UUID.randomUUID().toString(), new ArrayList<>(log));
-            log.clear();
-            return List.of(c);
-        }
-        if (pending.isEmpty()) return List.of();
-        Changes c = new Changes(new ArrayList<>(pending.values()));
+        if (buffered() == 0 && spilled.isEmpty()) return List.of();
+        Changes c = new Changes(ordered ? UUID.randomUUID().toString() : null,
+                new ArrayList<>(ordered ? log : pending.values()), List.copyOf(spilled), null);
+        log.clear();
         pending.clear();
+        spilled.clear();
         return List.of(c);
     }
 
     @Override
-    public void close() {}
+    public void close() {
+        if (spiller != null) spiller.close();
+    }
 }

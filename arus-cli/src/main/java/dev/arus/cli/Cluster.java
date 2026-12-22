@@ -283,8 +283,17 @@ final class Cluster {
         try (RestClusterClient<StandaloneClusterId> client = client(rest(args))) {
             Collection<JobStatusMessage> jobs = client.listJobs().get(30, TimeUnit.SECONDS);
             for (JobStatusMessage j : jobs.stream().sorted((a, b) -> Long.compare(b.getStartTime(), a.getStartTime())).toList())
+            {
                 System.out.printf("%-30s %s %-10s started %s%n", j.getJobName(), j.getJobId(), j.getJobState(),
                         java.time.Instant.ofEpochMilli(j.getStartTime()));
+                if (j.getJobState() != org.apache.flink.api.common.JobStatus.RUNNING) continue;
+                try {
+                    SnapshotWatch.Progress p = SnapshotWatch.read(client.getWebInterfaceURL(), j.getJobId().toString(), List.of());
+                    if (p != null) System.out.println("  snapshot " + p.describe() + (p.tables().size() > 1 ? " " + p.tables() : ""));
+                } catch (Exception e) {
+                    System.out.println("  snapshot progress unavailable: " + e.getMessage());
+                }
+            }
             return 0;
         }
     }

@@ -12,6 +12,8 @@ import org.apache.flink.api.connector.sink2.SinkWriter;
 import org.apache.flink.api.connector.sink2.SupportsCommitter;
 import org.apache.flink.api.connector.sink2.WriterInitContext;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.flink.metrics.Gauge;
+import org.apache.flink.metrics.MetricGroup;
 
 /**
  * Sink V2 for {@link JdbcSinkPlugin}: {@link JdbcWriter} collects per checkpoint, {@link JdbcCommitter} writes
@@ -31,9 +33,19 @@ final class JdbcSink implements Sink<ArusRecord>, SupportsCommitter<Changes> {
     /** Run once per connection, e.g. to turn foreign key checks off; null for none. */
     private final String sessionSetup;
     private final String onTruncate;
+    /** {@code max_buffered_rows}; 0 and a null spill: no bound. */
+    private final int maxBuffered;
+    private final Spill spill;
 
     JdbcSink(Map<String, Object> connection, List<TablePlan> plans, int batchSize, Schema wireSchema, RecordDecryptor decryptor,
              CommitMarks marks, String sessionSetup, String onTruncate) {
+        this(connection, plans, batchSize, wireSchema, decryptor, marks, sessionSetup, onTruncate, 0, null);
+    }
+
+    JdbcSink(Map<String, Object> connection, List<TablePlan> plans, int batchSize, Schema wireSchema, RecordDecryptor decryptor,
+             CommitMarks marks, String sessionSetup, String onTruncate, int maxBuffered, Spill spill) {
+        this.maxBuffered = maxBuffered;
+        this.spill = spill;
         this.onTruncate = onTruncate;
         this.marks = marks;
         this.sessionSetup = sessionSetup;
@@ -45,15 +57,25 @@ final class JdbcSink implements Sink<ArusRecord>, SupportsCommitter<Changes> {
     }
 
     @Override
-    public SinkWriter<ArusRecord> createWriter(WriterInitContext context) { return new JdbcWriter(plans, marks != null, onTruncate); }
+    public SinkWriter<ArusRecord> createWriter(WriterInitContext context) { return writer(context.metricGroup()); }
 
     @Override
     @SuppressWarnings("deprecation")
-    public SinkWriter<ArusRecord> createWriter(InitContext context) { return new JdbcWriter(plans, marks != null, onTruncate); }
+    public SinkWriter<ArusRecord> createWriter(InitContext context) { return writer(context.metricGroup()); }
+
+    private JdbcWriter writer(MetricGroup metrics) {
+        SpillWriter spiller = spill == null || maxBuffered == 0 ? null
+                : new SpillWriter.Jdbc(connection, spill, batchSize, new Changes.Serializer(wireSchema));
+        JdbcWriter w = new JdbcWriter(plans, marks != null, onTruncate, maxBuffered, spiller,
+                metrics.counter("arus_sink_spilled_rows_total"));
+        metrics.gauge("arus_sink_buffered_rows", (Gauge<Integer>) w::buffered);
+        return w;
+    }
 
     @Override
     public Committer<Changes> createCommitter(CommitterInitContext context) {
-        return new JdbcCommitter(connection, plans, batchSize, decryptor, marks, sessionSetup, context.metricGroup());
+        return new JdbcCommitter(connection, plans, batchSize, decryptor, marks, sessionSetup, context.metricGroup(), spill,
+                new Changes.Serializer(wireSchema));
     }
 
     @Override
