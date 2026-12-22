@@ -42,7 +42,8 @@ import org.junit.jupiter.api.Test;
  * skips the kill. Uses its own databases {@code ld_src} and {@code ld_dst}. For measurements:
  * {@code -Dload.targetPort=55512} puts {@code ld_dst} on a second PostgreSQL ({@code docker compose --profile load},
  * service {@code postgres-target}), so source and target do not share a server and the slot holds only the source's
- * WAL; {@code -Dload.jfr=FILE} records the pipeline process with Java Flight Recorder (each process its own file).
+ * WAL; {@code -Dload.jfr=FILE} records the pipeline process with Java Flight Recorder (each process its own file);
+ * {@code -Dload.urlParams=?k=v} is appended to the sink URL. Results: docs/roadmap.md, M1.5 finding 17.
  */
 class LoadE2ETest {
     static final int ROWS = Integer.getInteger("load.rows", 60_000);
@@ -54,6 +55,8 @@ class LoadE2ETest {
     static final int METRICS = 19261;
     static final int TARGET_PORT = Integer.getInteger("load.targetPort", 55510);
     static final String JFR = System.getProperty("load.jfr");
+    /** Appended to the sink URL, e.g. {@code ?reWriteBatchedInserts=false} to compare. */
+    static final String URL_PARAMS = System.getProperty("load.urlParams", "");
     static int jfrRuns;
     /** About 20 chunks for the default size, so the progress moves in steps; 20000 rows a chunk at most. */
     static final int CHUNK = Math.max(1_000, Math.min(20_000, ROWS / 20));
@@ -168,11 +171,11 @@ class LoadE2ETest {
                   id: sink
                   type: jdbc
                   connector: arus.jdbc@0.1.0
-                  url: jdbc:postgresql://127.0.0.1:%d/ld_dst
+                  url: jdbc:postgresql://127.0.0.1:%d/ld_dst%s
                   username: arus
                   password: ${env:E2E_DB_PASSWORD}
                   batch_size: 1000
-                """.formatted(PARALLELISM, INTERVAL, TARGET_PORT));
+                """.formatted(PARALLELISM, INTERVAL, TARGET_PORT, URL_PARAMS));
         return f;
     }
 

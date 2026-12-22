@@ -303,6 +303,33 @@ Temuan:
 16. **`arus.properties`.** Opsi CLI dan default setelan connector per instalasi (§5.7).
    - `LoadE2ETest` mengambil `chunk_size`, `max_buffered_rows`, dan opsi progres dari file itu.
    - Bukti bahwa nilainya terpakai: ada baris yang di-spill, dan jumlah chunk sesuai `chunk_size` dari file.
+17. **Throughput snapshot dan WAL slot, diukur.** Dugaan di temuan no. 12 diuji dengan `LoadE2ETest` dan saklar baru: `-Dload.targetPort=55512` menaruh `ld_dst` di PostgreSQL kedua (`docker compose --profile load`, service `postgres-target`), `-Dload.jfr=FILE` merekam proses pipeline dengan Java Flight Recorder, `-Dload.urlParams` menambah parameter URL sink. Metrik busy/backpressure per task diambil dari REST Flink setiap 5 detik. Mesin sama (16 core), 1 juta baris 50 kolom (634 MB), parallelism 2, checkpoint 10 detik, tanpa kill:
+
+   | Varian | Throughput | Catatan |
+   |---|---|---|
+   | target terpisah, `max_buffered_rows: 20000`, heap 512 MB | 10.100 baris/detik | acuan; 2 juta baris: 8.800 baris/detik |
+   | + `reWriteBatchedInserts=true` | 10.060 | tidak berpengaruh |
+   | `max_buffered_rows: 0`, heap 2,5 GB (tanpa spill) | 10.400 | spill bukan penyebab utama |
+   | writer dan committer di task terpisah (`disableChaining`) | 10.900 | **ditolak**: committable berisi buffer, jadi buffer ada dua salinan di heap; run dengan JFR OOM di 512 MB |
+   | parallelism 4, heap 2 GB | 10.900 | parallelism 4 dengan heap 512 MB: OOM |
+   | eksperimen: source 2 subtask (`parallelism.max` dinaikkan, tidak di-commit) | 11.600 | committer jadi task paling sibuk |
+
+   Kapasitas PostgreSQL target sendiri jauh di atas itu: `INSERT … SELECT` 1 juta baris yang sama 77.000 baris/detik, `COPY` biner dari klien 111.000 baris/detik.
+
+   Temuan:
+   - **WAL slot**: 4,3 GB di temuan no. 12 hampir seluruhnya WAL tulisan target (spill dan upsert) di cluster yang sama. Dengan target terpisah, slot menahan 150 MB untuk 1 juta baris dan 547 MB untuk 2 juta baris. Itu WAL perubahan yang dibuat uji di sumber selama snapshot berjalan, tidak ikut volume snapshot. Target di cluster yang sama dengan sumber tetap didukung, tetapi WAL-nya ikut ditahan slot selama snapshot. Itu perlu masuk perhitungan disk.
+   - **Bukan pembatas**: PostgreSQL target, spill, `reWriteBatchedInserts`, CPU (JVM rata-rata 1,3 core dari 16).
+   - **Pembatasnya jalur tulis sink.** Profil JFR thread sink (writer dan committer satu thread) untuk 2 juta baris (227 detik):
+     - menunggu balasan `executeBatch` upsert 44 detik;
+     - menulis spill 28 detik;
+     - CPU terbanyak di `bind` (konversi `numeric` dan timestamp di pgjdbc), lalu serialisasi wire untuk spill dan committable.
+   - **Commit memblokir writer.** Commit berjalan di thread task itu sesudah checkpoint selesai, jadi selama transaksi berjalan writer tidak menerima baris dan source kena backpressure (46–68% waktu). Menambah parallelism tidak menolong, karena tiap committer menulis baris per baris lewat extended protocol.
+   - **Memori.** `max_buffered_rows` berlaku per subtask sink. Heap perlu sekitar parallelism × `max_buffered_rows` × ukuran baris di memori, ditambah bawaan Flink.
+   - **500 GB.** Dengan 5–6 MB/detik, 500 GB butuh sekitar 1 hari.
+
+   Langkah berikut yang menjanjikan (belum dikerjakan):
+   1. Jalur bulk untuk baris snapshot di PostgreSQL: `COPY` biner ke tabel staging, lalu `INSERT … SELECT … ON CONFLICT`, dalam transaksi commit yang sama. Plafon target yang diukur sekitar 10× laju sekarang.
+   2. Sesudah itu, snapshot paralel di source. Flink CDC membagi chunk ke beberapa reader, dan stream split baru diberikan sesudah checkpoint yang menyusul selesainya semua chunk, sehingga urutan per key tetap terjaga. Kapabilitas `ordering: global` dan `parallelism.max: 1` harus dipisah antara fase snapshot dan fase stream, dan aturan FK (temuan no. 8) perlu ditinjau ulang.
 
 ## Struktur repo
 
