@@ -61,6 +61,7 @@ public final class Main {
         if (args.length == 0) usage();
         int code;
         try {
+            props = ArusProperties.find(args, System.getenv(), Path.of("").toAbsolutePath(), jarDir());
             code = switch (args[0]) {
                 case "validate" -> validate(args);
                 case "run" -> run(args);
@@ -89,6 +90,16 @@ public final class Main {
         System.exit(code);
     }
 
+    /** The folder of arus.jar; null when run from classes. */
+    static Path jarDir() {
+        try {
+            Path jar = Path.of(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            return Files.isDirectory(jar) ? null : jar.getParent();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     static int usage() {
         System.err.println("usage: arus validate <pipeline.yaml> [--catalog FILE]\n"
                 + "       arus probe <pipeline.yaml> [--catalog FILE]\n"
@@ -104,6 +115,8 @@ public final class Main {
                 + "       arus plugin check <jar>\n"
                 + "       arus plugin install <jar> [--plugins DIR]\n"
                 + "  every pipeline command also takes --plugins DIR (default: ARUS_PLUGINS, else plugins/ next to arus.jar)\n"
+                + "  every command takes --config FILE (default: ARUS_CONFIG, else ./arus.properties, else next to arus.jar):\n"
+                + "  options without --, for all commands or as <command>.<option>, and connector.<plugin id>.<key> defaults\n"
                 + "       arus keygen");
         System.exit(2);
         return 2;
@@ -111,9 +124,29 @@ public final class Main {
 
     static String arg(String[] a, int i) { return i < a.length ? a[i] : String.valueOf(usage()); }
 
+    /** {@code arus.properties} of this invocation ({@link ArusProperties}). */
+    static ArusProperties props = ArusProperties.NONE;
+
+    /** The option on the command line, else in {@code arus.properties} (for this command, then for all), else dflt. */
     static String opt(String[] a, String name, String dflt) {
+        String v = line(a, name);
+        if (v != null) return v;
+        v = a.length == 0 ? null : props.option(a[0], name.substring(2));
+        return v != null ? v : dflt;
+    }
+
+    /** As {@link #opt}, with an environment variable between the command line and the file. */
+    static String optEnv(String[] a, String name, String env) {
+        String v = line(a, name);
+        if (v != null) return v;
+        v = System.getenv(env);
+        return v != null ? v : opt(a, name, null);
+    }
+
+    /** The option on the command line only. */
+    static String line(String[] a, String name) {
         for (int i = 0; i < a.length - 1; i++) if (a[i].equals(name)) return a[i + 1];
-        return dflt;
+        return null;
     }
 
     /** Plugins of the pipeline compiled last; their JARs are the job's user JARs. */
@@ -131,7 +164,14 @@ public final class Main {
         loaded = Plugins.load(Plugins.dir(args), java.util.Arrays.asList(def.source().connector(), def.sink().connector()));
         // libraries inside plugins may look classes up through the context classloader, as they do in a Flink task
         Thread.currentThread().setContextClassLoader(loaded.loader());
-        return new Compiler(loaded.registry(), new SecretResolver(), marks);
+        for (String k : props.unknownConnectors(loaded.registry().all().values().stream()
+                .map(i -> i.descriptor().id()).collect(java.util.stream.Collectors.toSet())))
+            System.err.println("WARNING " + props + ": " + k + " names no installed plugin");
+        ArusProperties file = props;
+        return new Compiler(loaded.registry(), new SecretResolver(), marks).defaults(new Compiler.ConnectorDefaults() {
+            @Override public java.util.Map<String, Object> of(String id) { return file.connectorDefaults(id); }
+            @Override public String origin() { return file.toString(); }
+        });
     }
 
     static Compiler.Compilation compile(PipelineDef def, String[] args) throws IOException {
@@ -220,7 +260,10 @@ public final class Main {
         Compiler.Compilation c = compile(def, args);
         if (c.hasErrors()) return 1;
 
-        Path checkpoints = Path.of(opt(args, "--checkpoints", "checkpoints/" + def.name())).toAbsolutePath();
+        // on the command line: this pipeline's folder; in arus.properties: the folder of all pipelines
+        String cpLine = line(args, "--checkpoints"), cpFile = cpLine != null ? null : props.option("run", "checkpoints");
+        Path checkpoints = (cpLine != null ? Path.of(cpLine) : cpFile != null ? Path.of(cpFile).resolve(def.name())
+                : Path.of("checkpoints", def.name())).toAbsolutePath();
         Files.createDirectories(checkpoints);
         String restore = opt(args, "--restore", null);
         if ("latest".equals(restore)) {

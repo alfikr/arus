@@ -90,7 +90,8 @@ class DeployE2ETest {
                   username: arus
                   password: ${env:E2E_DB_PASSWORD}
                   tables: [public.orders]
-                  snapshot: { mode: initial, chunk_size: 2000 }
+                  snapshot: { mode: initial }
+                  chunk_size: 2000
                   slot: { name: arus_deploy }
                 nodes:
                   - { id: fresh, type: filter, where: "status <> 'void'" }

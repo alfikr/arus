@@ -34,6 +34,28 @@ public final class Compiler {
     private final PluginRegistry plugins;
     private final SecretResolver secrets;
     private final Map<String, Map<String, ProtectPlan.Rule>> catalog;
+    private ConnectorDefaults defaults = ConnectorDefaults.NONE;
+
+    /**
+     * Defaults of connector settings by plugin id (e.g. from {@code arus.properties}), below what the pipeline
+     * writes. Values may be strings; they take the types of the plugin's {@code config_schema}.
+     */
+    public interface ConnectorDefaults {
+        ConnectorDefaults NONE = new ConnectorDefaults() {
+            @Override public Map<String, Object> of(String pluginId) { return Map.of(); }
+            @Override public String origin() { return "defaults"; }
+        };
+
+        Map<String, Object> of(String pluginId);
+
+        /** Where they come from, for messages, e.g. the file name. */
+        String origin();
+    }
+
+    public Compiler defaults(ConnectorDefaults d) {
+        this.defaults = d == null ? ConnectorDefaults.NONE : d;
+        return this;
+    }
 
     public Compiler(PluginRegistry plugins, SecretResolver secrets) { this(plugins, secrets, Map.of()); }
 
@@ -164,11 +186,21 @@ public final class Compiler {
         c.sink = resolve(def.sink(), "sink", Descriptor.Kind.SINK, p);
         if (c.source == null || c.sink == null) return c;
 
-        c.sourceConfig = config("source", def.source(), p);
-        c.sinkConfig = config("sink", def.sink(), p);
+        java.util.Set<String> defaulted = new java.util.TreeSet<>();
+        c.sourceConfig = config("source", def.source(), c.source.descriptor(), defaulted, p);
+        c.sinkConfig = config("sink", def.sink(), c.sink.descriptor(), defaulted, p);
         if (c.sourceConfig == null || c.sinkConfig == null) return c;
+        // the descriptor's config_schema first: unknown keys and wrong types, before the plugin reads the config
+        int before = p.size();
+        p.addAll(ConfigSchema.check(c.source.descriptor().configSchema(), c.sourceConfig.asMap(), "source"));
+        p.addAll(ConfigSchema.check(c.sink.descriptor().configSchema(), c.sinkConfig.asMap(), "sink"));
+        if (p.subList(before, p.size()).stream().anyMatch(x -> x.severity() == Problem.Severity.ERROR)) {
+            origin(p, before, defaulted);
+            return c;
+        }
         p.addAll(c.source.plugin().validate(c.sourceConfig));
         p.addAll(c.sink.plugin().validate(c.sinkConfig));
+        origin(p, before, defaulted);
         if (c.hasErrors()) return c;
 
         Descriptor.Capabilities src = c.source.descriptor().capabilities();
@@ -228,6 +260,42 @@ public final class Compiler {
         c.sinkSchema = v.schema();
         c.decryptor = v.decryptor();
         return true;
+    }
+
+    /**
+     * {@code given} over {@code dflt}, maps merged key by key; defaults typed by the schema. Records in
+     * {@code defaulted} the paths of the values taken from the defaults.
+     */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> merge(Map<String, Object> schema, Map<String, Object> dflt, Map<String, Object> given, String path,
+                                     List<String> at, java.util.Set<String> defaulted) {
+        Map<String, Object> out = new java.util.LinkedHashMap<>(given);
+        for (Map.Entry<String, Object> e : dflt.entrySet()) {
+            List<String> here = new ArrayList<>(at);
+            here.add(e.getKey());
+            Object mine = given.get(e.getKey());
+            if (mine == null) {
+                out.put(e.getKey(), typed(schema, here, e.getValue()));
+                defaulted.add(path + "." + String.join(".", here));
+            } else if (mine instanceof Map<?, ?> m && e.getValue() instanceof Map<?, ?> dm) {
+                out.put(e.getKey(), merge(schema, (Map<String, Object>) dm, (Map<String, Object>) m, path, here, defaulted));
+            }
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object typed(Map<String, Object> schema, List<String> at, Object v) {
+        if (v instanceof Map<?, ?> m) {
+            Map<String, Object> out = new java.util.LinkedHashMap<>();
+            for (Map.Entry<String, Object> e : ((Map<String, Object>) m).entrySet()) {
+                List<String> here = new ArrayList<>(at);
+                here.add(e.getKey());
+                out.put(e.getKey(), typed(schema, here, e.getValue()));
+            }
+            return out;
+        }
+        return ConfigSchema.coerce(schema == null ? null : ConfigSchema.at(schema, at), v);
     }
 
     /** Node definitions with their ids checked; null when the list itself is malformed. */
@@ -324,9 +392,23 @@ public final class Compiler {
         return i;
     }
 
-    private Config config(String path, PipelineDef.Node n, List<Problem> p) {
+    /** Problems about a setting that came from the defaults say so: the pipeline does not show it. */
+    private void origin(List<Problem> p, int from, java.util.Set<String> defaulted) {
+        for (int i = from; i < p.size(); i++) {
+            Problem x = p.get(i);
+            for (String d : defaulted)
+                if (x.path().equals(d) || x.path().startsWith(d + ".")) {
+                    p.set(i, new Problem(x.severity(), x.path(), x.message() + " (set in " + defaults.origin() + ")"));
+                    break;
+                }
+        }
+    }
+
+    private Config config(String path, PipelineDef.Node n, Descriptor d, java.util.Set<String> defaulted, List<Problem> p) {
+        String id = n.connector().contains("@") ? n.connector().substring(0, n.connector().indexOf('@')) : n.connector();
+        Map<String, Object> raw = merge(d.configSchema(), defaults.of(id), n.config(), path, new ArrayList<>(), defaulted);
         try {
-            return new Config(path, secrets.resolve(path, n.config()), n.config());
+            return new Config(path, secrets.resolve(path, raw), raw);
         } catch (IllegalArgumentException e) {
             p.add(Problem.error(path, e.getMessage()));
             return null;

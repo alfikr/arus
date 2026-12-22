@@ -300,6 +300,29 @@ resources: [replication_slot, publication, heartbeat_table]   # dibuat di sistem
 state_version: 3
 ```
 
+**`config_schema` juga diperiksa compiler**, sebelum `validate` milik plugin. Yang didukung adalah subset JSON Schema: `required`, `properties` (`type`, `minimum`, `enum`, dan untuk object lagi `properties`/`required`/`additionalProperties`), serta `additionalProperties`.
+- Dengan `additionalProperties: false`, kunci yang tidak terdaftar adalah ERROR. Pesannya menyebut kunci terdaftar yang paling mirip, atau tingkat tempat kunci itu seharusnya, mis. `source.snapshot.chunk_size: unknown key; chunk_size belongs one level up, at source.chunk_size`. Typo seperti itu tidak lagi diabaikan diam-diam.
+- Tanpa `additionalProperties: false`, kunci lain diloloskan seperti di JSON Schema, sehingga plugin lama tetap jalan. Plugin bawaan menutup schema-nya.
+- Nilai skalar boleh berupa string yang bisa diparse (dari `arus.properties` atau referensi secret). Pesan galat tidak pernah memuat nilai.
+
+**`arus.properties`.** Setelan instalasi yang tidak perlu diulang di setiap baris perintah atau pipeline:
+```properties
+# opsi CLI tanpa --, untuk semua perintah atau untuk satu perintah (run., deploy., ...)
+plugins=/opt/arus/plugins
+flink=http://flink:8081
+checkpoints=/var/lib/arus/checkpoints        # run: satu folder per pipeline di bawahnya
+run.metrics-port=9249
+run.events=/var/log/arus/events.jsonl
+# default setelan connector, per id plugin; kunci bertingkat dengan titik
+connector.arus.jdbc.max_buffered_rows=50000
+connector.arus.cdc-postgres.chunk_size=20000
+connector.arus.cdc-postgres.slot.warn_lag_mb=1024
+```
+- Dicari di `--config FILE`, lalu `ARUS_CONFIG`, lalu `./arus.properties`, lalu di sebelah `arus.jar`. Tidak ada file tidak apa-apa; file yang disebut tapi tidak ada adalah galat.
+- Prioritas opsi: baris perintah, lalu `ARUS_PLUGINS`/`ARUS_FLINK` (khusus `plugins` dan `flink`), lalu `<perintah>.<opsi>`, lalu `<opsi>`, lalu bawaan. Opsi per run (`--restore`, `--allow-non-restored-state`) hanya di baris perintah.
+- Prioritas setelan connector: yang ditulis pipeline, lalu `connector.<id>.<kunci>`, lalu bawaan plugin. Nilai dari file diberi tipe menurut `config_schema` (list dipisah koma) dan diperiksa seperti setelan pipeline. Galatnya menyebut file asalnya. Nilai boleh berupa referensi secret (`${env:...}`).
+- Kunci yang tidak dikenal adalah galat, dengan saran kunci terdekat. `connector.*` untuk plugin yang tidak terpasang adalah peringatan.
+
 **Capability adalah janji yang diperiksa compiler**, bukan dokumentasi. Compiler WAJIB menolak pipeline yang bergantung pada capability yang tidak dijanjikan, antara lain:
 - node stateful per subject (mis. `onnx_infer` dengan fitur riwayat) di belakang source dengan `ordering` yang tidak menjamin urutan per `subject_key` (§5.4), kecuali node dikonfigurasi menangani record tidak berurutan;
 - `snapshot.order: none` tanpa strategi snapshot di node stateful (Lampiran D.10). Uji spike menunjukkan snapshot Flink CDC tidak urut waktu, bahkan dengan PK yang urut waktu;

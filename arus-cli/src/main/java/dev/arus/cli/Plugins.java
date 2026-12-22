@@ -35,9 +35,9 @@ final class Plugins {
 
     record Loaded(ClassLoader loader, PluginRegistry registry, List<Path> jars) {}
 
-    /** {@code --plugins}, else {@code ARUS_PLUGINS}, else {@code plugins/} next to arus.jar. */
+    /** {@code --plugins}, else {@code ARUS_PLUGINS}, else {@code plugins} in arus.properties, else {@code plugins/} next to arus.jar. */
     static Path dir(String[] args) {
-        String d = Main.opt(args, "--plugins", System.getenv("ARUS_PLUGINS"));
+        String d = Main.optEnv(args, "--plugins", "ARUS_PLUGINS");
         if (d != null) return Path.of(d).toAbsolutePath();
         try {
             Path jar = Path.of(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI());

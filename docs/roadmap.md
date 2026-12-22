@@ -296,6 +296,13 @@ Temuan:
 14. **`CREATE TABLE IF NOT EXISTS` tidak aman terhadap start bersamaan.** Dua pipeline dengan target yang sama dan mulai bersamaan saling bertabrakan saat membuat `arus_spill`. Yang kalah gagal start dengan `duplicate key value violates unique constraint "pg_type_typname_nsp_index"`. Ini terlihat di `OperationsE2ETest.schemaChangesAtTheSource`. `arus_commits` (`write_mode: ordered`) punya celah yang sama.
    - Reproduksi: 8 koneksi membuat tabel yang sama serentak, 20 putaran. Hasilnya 140 dari 160 gagal.
    - Kini kedua tabel dibuat lewat `createIfAbsent`. Bila terjadi bentrokan (SQLSTATE `23505`/`42P07`, MySQL 1050), perintahnya diulang sekali. Hasil reproduksi yang sama: 0 dari 160 gagal.
+15. **Setelan connector yang salah tulis diabaikan diam-diam.** Hanya kunci tingkat atas pipeline yang diperiksa. `DeployE2ETest` menulis `snapshot: { chunk_size: 2000 }`, padahal `chunk_size` adalah kunci source, sehingga uji itu sebenarnya memakai chunk bawaan 8096.
+   - Kini compiler memeriksa `config_schema` descriptor (§5.7). Kedua plugin bawaan mendaftar semua kuncinya dengan `additionalProperties: false`.
+   - Kunci asing, tipe yang salah, dan nilai di bawah minimum menjadi ERROR dengan saran kunci terdekat.
+   - `DeployE2ETest` diperbaiki.
+16. **`arus.properties`.** Opsi CLI dan default setelan connector per instalasi (§5.7).
+   - `LoadE2ETest` mengambil `chunk_size`, `max_buffered_rows`, dan opsi progres dari file itu.
+   - Bukti bahwa nilainya terpakai: ada baris yang di-spill, dan jumlah chunk sesuai `chunk_size` dari file.
 
 ## Struktur repo
 

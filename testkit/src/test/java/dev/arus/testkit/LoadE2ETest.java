@@ -3,9 +3,11 @@ package dev.arus.testkit;
 import static dev.arus.testkit.OperationsE2ETest.metric;
 import static dev.arus.testkit.OperationsE2ETest.scrape;
 import static dev.arus.testkit.ReplicationE2ETest.JAR;
-import static dev.arus.testkit.ReplicationE2ETest.arusWithHeap;
+import static dev.arus.testkit.ReplicationE2ETest.arusWithJvm;
 import static dev.arus.testkit.ReplicationE2ETest.hasCheckpoint;
 import static dev.arus.testkit.ReplicationE2ETest.pg;
+import static dev.arus.testkit.ReplicationE2ETest.USER;
+import static dev.arus.testkit.ReplicationE2ETest.PASSWORD;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -37,7 +39,10 @@ import org.junit.jupiter.api.Test;
  * Small by default, so it runs with the other end-to-end tests. As a load test:
  * {@code -Dload.rows=5000000 -Dload.heap=512m -Dload.maxBuffered=20000 -Dload.parallelism=2 -Dload.interval=10s}.
  * {@code -Dload.maxBuffered=0} turns the bound off (to see what the heap does without it); {@code -Dload.kill=false}
- * skips the kill. Uses its own databases {@code ld_src} and {@code ld_dst}.
+ * skips the kill. Uses its own databases {@code ld_src} and {@code ld_dst}. For measurements:
+ * {@code -Dload.targetPort=55512} puts {@code ld_dst} on a second PostgreSQL ({@code docker compose --profile load},
+ * service {@code postgres-target}), so source and target do not share a server and the slot holds only the source's
+ * WAL; {@code -Dload.jfr=FILE} records the pipeline process with Java Flight Recorder (each process its own file).
  */
 class LoadE2ETest {
     static final int ROWS = Integer.getInteger("load.rows", 60_000);
@@ -47,6 +52,9 @@ class LoadE2ETest {
     static final String INTERVAL = System.getProperty("load.interval", "5s");
     static final boolean KILL = !"false".equals(System.getProperty("load.kill"));
     static final int METRICS = 19261;
+    static final int TARGET_PORT = Integer.getInteger("load.targetPort", 55510);
+    static final String JFR = System.getProperty("load.jfr");
+    static int jfrRuns;
     /** About 20 chunks for the default size, so the progress moves in steps; 20000 rows a chunk at most. */
     static final int CHUNK = Math.max(1_000, Math.min(20_000, ROWS / 20));
     static Path work;
@@ -79,6 +87,9 @@ class LoadE2ETest {
             st.execute("DROP DATABASE IF EXISTS ld_src WITH (FORCE)");
             st.execute("DROP DATABASE IF EXISTS ld_dst WITH (FORCE)");
             st.execute("CREATE DATABASE ld_src");
+        }
+        try (Connection c = conn("arus", TARGET_PORT); Statement st = c.createStatement()) {
+            st.execute("DROP DATABASE IF EXISTS ld_dst WITH (FORCE)");
             st.execute("CREATE DATABASE ld_dst");
         }
         StringBuilder ddl = new StringBuilder("CREATE TABLE public.wide (id bigint PRIMARY KEY");
@@ -107,14 +118,21 @@ class LoadE2ETest {
         }
     }
 
+    /** ld_dst lives on the target server; everything else on the test kit's PostgreSQL. */
+    static Connection db(String db) throws SQLException { return db.equals("ld_dst") ? conn(db, TARGET_PORT) : pg(db); }
+
+    static Connection conn(String db, int port) throws SQLException {
+        return java.sql.DriverManager.getConnection("jdbc:postgresql://127.0.0.1:" + port + "/" + db, USER, PASSWORD);
+    }
+
     static void sql(String db, String... statements) throws SQLException {
-        try (Connection c = pg(db); Statement st = c.createStatement()) {
+        try (Connection c = db(db); Statement st = c.createStatement()) {
             for (String s : statements) st.execute(s);
         }
     }
 
     static String one(String db, String query) throws SQLException {
-        try (Connection c = pg(db); Statement st = c.createStatement(); ResultSet rs = st.executeQuery(query)) {
+        try (Connection c = db(db); Statement st = c.createStatement(); ResultSet rs = st.executeQuery(query)) {
             return rs.next() ? rs.getString(1) : null;
         }
     }
@@ -146,17 +164,31 @@ class LoadE2ETest {
                   tables: [public.wide]
                   snapshot: { mode: initial }
                   slot: { name: arus_ld_wide }
-                  chunk_size: %d
                 sink:
                   id: sink
                   type: jdbc
                   connector: arus.jdbc@0.1.0
-                  url: jdbc:postgresql://127.0.0.1:55510/ld_dst
+                  url: jdbc:postgresql://127.0.0.1:%d/ld_dst
                   username: arus
                   password: ${env:E2E_DB_PASSWORD}
                   batch_size: 1000
-                  max_buffered_rows: %d
-                """.formatted(PARALLELISM, INTERVAL, CHUNK, MAX_BUFFERED));
+                """.formatted(PARALLELISM, INTERVAL, TARGET_PORT));
+        return f;
+    }
+
+    /**
+     * Chunk size, buffer bound and the progress options come from arus.properties, not from the pipeline or the
+     * command line: the spill counter and the number of chunks show that they took effect.
+     */
+    static Path properties(Path events) throws IOException {
+        Path f = work.resolve("arus.properties");
+        Files.writeString(f, """
+                run.events=%s
+                run.progress-interval=1
+                run.progress-step=5
+                connector.arus.cdc-postgres.chunk_size=%d
+                connector.arus.jdbc.max_buffered_rows=%d
+                """.formatted(events, CHUNK, MAX_BUFFERED));
         return f;
     }
 
@@ -229,11 +261,11 @@ class LoadE2ETest {
     @Test
     void loadsAWideTableWithABoundedBuffer() throws Exception {
         Path f = pipeline(), log = work.resolve("load.log"), chk = work.resolve("chk"), events = work.resolve("events.jsonl");
-        String[] watch = {"--events", events.toString(), "--progress-interval", "1", "--progress-step", "5"};
+        String[] watch = {"--config", properties(events).toString()};
         String expected = checksum("ld_src");
         Peak peak = new Peak();
         long t0 = System.nanoTime();
-        Process p = arusWithHeap(log, HEAP, concat(new String[] {"run", f.toString(), "--checkpoints", chk.toString(),
+        Process p = arusWithJvm(log, HEAP, jvm(), concat(new String[] {"run", f.toString(), "--checkpoints", chk.toString(),
                 "--metrics-port", Integer.toString(METRICS)}, watch));
         boolean changed = false, killed = !KILL;
         long changedAt = 0, deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(Math.max(5, ROWS / 20_000));
@@ -258,7 +290,7 @@ class LoadE2ETest {
                     p.destroyForcibly().waitFor();
                     System.out.printf("load: killed -9 at %,d target rows, %,.0f changes spilled so far%n", copied, peak.spilled);
                     Thread.sleep(2_000);
-                    p = arusWithHeap(log, HEAP, concat(new String[] {"run", f.toString(), "--checkpoints", chk.toString(),
+                    p = arusWithJvm(log, HEAP, jvm(), concat(new String[] {"run", f.toString(), "--checkpoints", chk.toString(),
                             "--restore", "latest", "--metrics-port", Integer.toString(METRICS)}, watch));
                     killed = true;
                 }
@@ -268,6 +300,7 @@ class LoadE2ETest {
             double seconds = (System.nanoTime() - t0) / 1e9;
             peak.sample(p, chk);
             assertEquals(expected, checksum("ld_dst"), "target differs from the source\n" + tail(log));
+            if (MAX_BUFFERED > 0) assertTrue(peak.spilled > 0, "max_buffered_rows from arus.properties did not apply");
             String orphans = MAX_BUFFERED == 0 ? "no" : one("ld_dst", "SELECT count(*) FROM arus_spill");
             System.out.printf("load: %,d rows x 50 columns (%s) equal in %.0f s = %,.0f rows/s; heap -Xmx%s, max_buffered_rows %d, "
                     + "parallelism %d, checkpoint every %s%n", ROWS, size("ld_src"), seconds, ROWS / seconds, HEAP, MAX_BUFFERED,
@@ -281,6 +314,13 @@ class LoadE2ETest {
             p.destroy();
             p.waitFor(30, TimeUnit.SECONDS);
         }
+    }
+
+    /** A flight recording per process with -Dload.jfr, profile settings (method samples every 10 ms). */
+    static List<String> jvm() {
+        if (JFR == null) return List.of();
+        String f = JFR.replaceAll("(\\.jfr)?$", "-" + (++jfrRuns) + ".jfr");
+        return List.of("-XX:StartFlightRecording=settings=profile,filename=" + f + ",dumponexit=true");
     }
 
     static String[] concat(String[] a, String[] b) {
@@ -320,6 +360,9 @@ class LoadE2ETest {
                 assertTrue(d.path("chunks_total").asLong() > 0, e.toString());
                 assertEquals(d.path("chunks_total").asLong(), d.path("chunks_finished").asLong(), e.toString());
                 assertEquals(100.0, d.path("tables").path("public.wide").asDouble(), e.toString());
+                // chunk_size from arus.properties: the key range (rows plus the inserts) in chunks of that size
+                long chunks = d.path("chunks_total").asLong(), expected = (ROWS + 1000 + CHUNK - 1) / CHUNK;
+                assertTrue(Math.abs(chunks - expected) <= 1, chunks + " chunks, expected about " + expected);
             }
             assertEquals("load@1", e.path("subject").asText());
         }
@@ -329,7 +372,9 @@ class LoadE2ETest {
             assertTrue(percents.get(i) >= percents.get(i - 1), "progress went back: " + percents);
         // the default size is read in a few checkpoints, so the steps between are few
         assertTrue(percents.stream().anyMatch(x -> x > 0 && x < 100), "progress in steps: " + percents);
-        assertTrue(eta, "a remaining time was estimated: " + all);
+        // a remaining time needs two checkpoints with progress in one process; the default size has about one
+        // before the kill and one after (SnapshotProgressTest covers the estimate itself)
+        if (ROWS >= 1_000_000) assertTrue(eta, "a remaining time was estimated: " + all);
         var scraped = scrape(METRICS);
         String series = scraped.keySet().stream().filter(k -> k.contains("arus_snapshot")).toList().toString();
         // Flink's reporters turn the dot of the table name into _, as in job_name

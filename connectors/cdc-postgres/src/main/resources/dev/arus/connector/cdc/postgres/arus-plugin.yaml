@@ -4,8 +4,33 @@ kind: source
 node_type: cdc
 spi: ">=0.1 <1.0"
 flink: ">=1.20 <2.0"
-config_schema:
+config_schema:                                 # spec §5.7; checked by the compiler, unknown keys are errors
   required: [hostname, database, username, tables, slot]
+  additionalProperties: false
+  properties:
+    hostname: { type: string }
+    port: { type: integer, minimum: 1 }
+    database: { type: string }
+    username: { type: string }
+    password: { type: string, x-arus-secret: true }
+    tables: { type: array, items: { type: string } }
+    operations: { type: array, items: { type: string } }
+    snapshot:
+      type: object
+      additionalProperties: false
+      properties:
+        mode: { type: string }
+    slot:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        warn_lag_mb: { type: integer, minimum: 0 }
+        critical_lag_mb: { type: integer, minimum: 0 }
+        warn_inactive_min: { type: integer, minimum: 0 }
+    publication: { type: string }
+    chunk_size: { type: integer, minimum: 1 }
 capabilities:
   boundedness: unbounded
   resume: checkpointed
