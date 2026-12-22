@@ -379,6 +379,8 @@ sink:
   schema_change: fail                 # fail | evolve | ignore
   write_mode: upsert                  # upsert | ordered (arus.jdbc)
   foreign_keys: enforce               # enforce | ignore (arus.jdbc)
+  max_buffered_rows: 100000           # perubahan per subtask di memori; 0: tanpa batas (arus.jdbc)
+  spill_table: arus_spill             # tempat buffer yang penuh sampai checkpoint-nya selesai (arus.jdbc)
 ```
 
 **Apa yang tidak berlaku.**
@@ -410,6 +412,16 @@ sink:
 **Snapshot.** Sink upsert tidak bergantung pada urutan baris snapshot. Flink CDC menormalkan perubahan selama chunk dibaca per primary key, sehingga setiap baris berakhir di nilai terbarunya.
 - Sink WAJIB berkapabilitas `idempotent_upsert` atau `exactly_once` (§5.7).
 - Sink *append* (mis. file atau Kafka tanpa key) BOLEH dipakai, tetapi editor WAJIB menyatakan bahwa baris snapshot tiba tidak berurutan waktu dan bisa bercampur dengan perubahan yang terjadi selama snapshot (temuan spike, Lampiran D.10).
+
+**Memori sink.** Sink yang menulis sesudah checkpoint selesai menahan perubahan satu interval checkpoint. Saat snapshot, itu semua baris yang dibaca dalam satu interval, yang tidak dibatasi apa pun selain kecepatan source.
+- Sink seperti itu WAJIB membatasi memorinya dan TIDAK BOLEH menulis ke tabel tujuan sebelum checkpoint selesai untuk melakukannya.
+- `arus.jdbc` membatasi buffer per subtask dengan `max_buffered_rows` (bawaan 100.000):
+  - Buffer yang penuh ditulis sebagai satu batch ke `spill_table` di tujuan dan di-commit. Batch itu dibuat sink bila belum ada, dan field terlindungi tetap dalam bentuk terlindungi.
+  - Committable hanya menyebut id batch dan jumlah barisnya.
+  - Sesudah checkpoint selesai, committer menerapkan batch-batch itu berurutan, lalu sisa buffer, lalu menghapus batch-nya, semua dalam satu transaksi.
+  - Batch yang semuanya sudah hilang berarti committable itu sudah diterapkan sebelum restore, jadi dilewati. Batch yang hilang sebagian atau kurang baris adalah galat.
+  - Batch dari checkpoint yang tidak pernah selesai tidak pernah diterapkan, dan dihapus sesudah 30 hari.
+  - Harganya: perubahan yang di-spill ditulis dua kali ke tujuan.
 
 **Perubahan schema di sumber.** `schema_change` menentukan reaksi pipeline:
 - `fail` (bawaan): pipeline berhenti dengan status `SCHEMA_CHANGED`. Pemakai membuat versi pipeline baru, yang di-deploy lewat savepoint, sehingga posisi source tidak hilang.

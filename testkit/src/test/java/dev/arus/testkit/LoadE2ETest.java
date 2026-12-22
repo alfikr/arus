@@ -1,0 +1,284 @@
+package dev.arus.testkit;
+
+import static dev.arus.testkit.OperationsE2ETest.metric;
+import static dev.arus.testkit.OperationsE2ETest.scrape;
+import static dev.arus.testkit.ReplicationE2ETest.JAR;
+import static dev.arus.testkit.ReplicationE2ETest.arusWithHeap;
+import static dev.arus.testkit.ReplicationE2ETest.hasCheckpoint;
+import static dev.arus.testkit.ReplicationE2ETest.pg;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Initial load of a wide table (50 columns) from PostgreSQL to PostgreSQL with a small heap and a bounded sink
+ * buffer ({@code max_buffered_rows}): changes during the snapshot, kill -9 once batches were spilled, restore, and at
+ * the end the target equals the source (row count and a checksum over every column). It also measures: rows per
+ * second, peak heap and resident memory of the pipeline process, checkpoint size, WAL held by the slot, and changes
+ * spilled.
+ *
+ * Small by default, so it runs with the other end-to-end tests. As a load test:
+ * {@code -Dload.rows=5000000 -Dload.heap=512m -Dload.maxBuffered=20000 -Dload.parallelism=2 -Dload.interval=10s}.
+ * {@code -Dload.maxBuffered=0} turns the bound off (to see what the heap does without it); {@code -Dload.kill=false}
+ * skips the kill. Uses its own databases {@code ld_src} and {@code ld_dst}.
+ */
+class LoadE2ETest {
+    static final int ROWS = Integer.getInteger("load.rows", 60_000);
+    static final String HEAP = System.getProperty("load.heap", "512m");
+    static final int MAX_BUFFERED = Integer.getInteger("load.maxBuffered", 5_000);
+    static final int PARALLELISM = Integer.getInteger("load.parallelism", 2);
+    static final String INTERVAL = System.getProperty("load.interval", "5s");
+    static final boolean KILL = !"false".equals(System.getProperty("load.kill"));
+    static final int METRICS = 19261;
+    static Path work;
+
+    /** 49 columns besides the key: text, varchar, integer, bigint, numeric, timestamptz, date, boolean. */
+    static final List<String[]> COLUMNS = new ArrayList<>();
+    static {
+        add("txt", 10, "text", "md5(g::text || '%d')");
+        add("vc", 5, "varchar(40)", "'kota-' || (g %% (%d * 37 + 11))");
+        add("int", 10, "integer", "(g * %d) %% 2000000000");
+        add("big", 4, "bigint", "g::bigint * 1000003 + %d");
+        add("num", 8, "numeric(14,2)", "((g * %d) %% 100000000)::numeric / 100");
+        add("ts", 5, "timestamptz(6)", "timestamptz '2020-01-01 00:00:00+00' + (g * %d) * interval '1 second'");
+        add("dt", 4, "date", "date '2000-01-01' + ((g + %d) %% 9000)");
+        add("bool", 3, "boolean", "(g + %d) %% 3 = 0");
+    }
+
+    static void add(String prefix, int n, String type, String expr) {
+        for (int i = 1; i <= n; i++) COLUMNS.add(new String[] {String.format("c_%s%02d", prefix, i), type, String.format(expr, i)});
+    }
+
+    @BeforeAll
+    static void setUp() throws Exception {
+        assumeTrue(Boolean.getBoolean("e2e"), "end-to-end tests run with -De2e=true (testkit/e2e.sh)");
+        assumeTrue(Files.exists(JAR), "build the CLI first: " + JAR);
+        assertEquals(49, COLUMNS.size());
+        work = Files.createTempDirectory("arus-ld");
+        try (Connection c = pg("arus"); Statement st = c.createStatement()) {
+            st.execute("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'arus_ld%'");
+            st.execute("DROP DATABASE IF EXISTS ld_src WITH (FORCE)");
+            st.execute("DROP DATABASE IF EXISTS ld_dst WITH (FORCE)");
+            st.execute("CREATE DATABASE ld_src");
+            st.execute("CREATE DATABASE ld_dst");
+        }
+        StringBuilder ddl = new StringBuilder("CREATE TABLE public.wide (id bigint PRIMARY KEY");
+        for (String[] col : COLUMNS) ddl.append(", ").append(col[0]).append(' ').append(col[1]);
+        ddl.append(")");
+        for (String db : List.of("ld_src", "ld_dst")) sql(db, ddl.toString());
+        long t0 = System.nanoTime();
+        int step = 500_000;
+        for (int from = 1; from <= ROWS; from += step) sql("ld_src", insert(from, Math.min(ROWS, from + step - 1)));
+        sql("ld_src", "VACUUM ANALYZE wide");
+        System.out.printf("load: %,d rows of 50 columns, %s in the source, generated in %.1f s%n", ROWS,
+                size("ld_src"), (System.nanoTime() - t0) / 1e9);
+    }
+
+    static String insert(long from, long to) {
+        StringBuilder b = new StringBuilder("INSERT INTO wide SELECT g");
+        for (String[] col : COLUMNS) b.append(", ").append(col[2]);
+        return b.append(" FROM generate_series(").append(from).append(", ").append(to).append(") g").toString();
+    }
+
+    @AfterAll
+    static void dropSlots() throws Exception {
+        if (work == null) return;
+        try (Connection c = pg("arus"); Statement st = c.createStatement()) {
+            st.execute("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'arus_ld%' AND NOT active");
+        }
+    }
+
+    static void sql(String db, String... statements) throws SQLException {
+        try (Connection c = pg(db); Statement st = c.createStatement()) {
+            for (String s : statements) st.execute(s);
+        }
+    }
+
+    static String one(String db, String query) throws SQLException {
+        try (Connection c = pg(db); Statement st = c.createStatement(); ResultSet rs = st.executeQuery(query)) {
+            return rs.next() ? rs.getString(1) : null;
+        }
+    }
+
+    static String size(String db) throws SQLException { return one(db, "SELECT pg_size_pretty(pg_total_relation_size('wide'))"); }
+
+    /** Row count and a sum of a hash of every row's text: equal on both sides when every column of every row is. */
+    static String checksum(String db) throws SQLException {
+        return one(db, "SELECT count(*) || ' rows, hash ' || coalesce(sum(('x' || substr(md5(w::text), 1, 15))::bit(60)::bigint), 0) "
+                + "FROM wide w");
+    }
+
+    static long targetRows() throws SQLException { return Long.parseLong(one("ld_dst", "SELECT count(*) FROM wide")); }
+
+    static Path pipeline() throws IOException {
+        Path f = work.resolve("load.yaml");
+        Files.writeString(f, """
+                pipeline: load@1
+                runtime: { parallelism: %d, checkpoint_interval: %s }
+                source:
+                  id: source
+                  type: cdc
+                  connector: arus.cdc-postgres@0.1.0
+                  hostname: 127.0.0.1
+                  port: 55510
+                  database: ld_src
+                  username: arus
+                  password: ${env:E2E_DB_PASSWORD}
+                  tables: [public.wide]
+                  snapshot: { mode: initial }
+                  slot: { name: arus_ld_wide }
+                  chunk_size: 20000
+                sink:
+                  id: sink
+                  type: jdbc
+                  connector: arus.jdbc@0.1.0
+                  url: jdbc:postgresql://127.0.0.1:55510/ld_dst
+                  username: arus
+                  password: ${env:E2E_DB_PASSWORD}
+                  batch_size: 1000
+                  max_buffered_rows: %d
+                """.formatted(PARALLELISM, INTERVAL, MAX_BUFFERED));
+        return f;
+    }
+
+    /** What the monitor saw over the run. */
+    static final class Peak {
+        long heapKb, rssKb, checkpointBytes, slotWalBytes;
+        double spilled;
+
+        void sample(Process p, Path chk) {
+            heapKb = Math.max(heapKb, heapUsedKb(p.pid()));
+            rssKb = Math.max(rssKb, rssKb(p.pid()));
+            checkpointBytes = Math.max(checkpointBytes, latestCheckpointBytes(chk));
+            try {
+                String wal = one("arus", "SELECT pg_current_wal_lsn() - restart_lsn FROM pg_replication_slots WHERE slot_name = 'arus_ld_wide'");
+                if (wal != null) slotWalBytes = Math.max(slotWalBytes, new BigDecimal(wal).longValue());
+            } catch (SQLException ignored) {
+            }
+            try {
+                spilled = Math.max(spilled, metric(scrape(METRICS), "arus_sink_spilled_rows_total", ""));
+            } catch (Exception ignored) {
+                // not up yet
+            }
+        }
+    }
+
+    /** Heap in use (survivor, eden and old generation), from jstat; 0 when it cannot be read. */
+    static long heapUsedKb(long pid) {
+        try {
+            Process j = new ProcessBuilder("jstat", "-gc", Long.toString(pid)).redirectErrorStream(true).start();
+            List<String> lines = new String(j.getInputStream().readAllBytes()).lines().toList();
+            j.waitFor(5, TimeUnit.SECONDS);
+            if (lines.size() < 2) return 0;
+            String[] head = lines.get(0).trim().split("\\s+"), vals = lines.get(1).trim().split("\\s+");
+            double kb = 0;
+            for (int i = 0; i < head.length && i < vals.length; i++)
+                if (List.of("S0U", "S1U", "EU", "OU").contains(head[i])) kb += Double.parseDouble(vals[i]);
+            return (long) kb;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /** Peak resident memory of the process so far (VmHWM). */
+    static long rssKb(long pid) {
+        try {
+            for (String l : Files.readAllLines(Path.of("/proc/" + pid + "/status")))
+                if (l.startsWith("VmHWM:")) return Long.parseLong(l.replaceAll("\\D", ""));
+        } catch (Exception ignored) {
+        }
+        return 0;
+    }
+
+    /** Size of the newest completed checkpoint (chk-N with a _metadata file). */
+    static long latestCheckpointBytes(Path chk) {
+        if (!Files.isDirectory(chk)) return 0;
+        try (Stream<Path> s = Files.walk(chk)) {
+            Path meta = s.filter(x -> x.getFileName().toString().equals("_metadata"))
+                    .max((a, b) -> Long.compare(a.toFile().lastModified(), b.toFile().lastModified())).orElse(null);
+            if (meta == null) return 0;
+            try (Stream<Path> d = Files.walk(meta.getParent())) {
+                return d.filter(Files::isRegularFile).mapToLong(x -> x.toFile().length()).sum();
+            }
+        } catch (IOException | java.io.UncheckedIOException e) {
+            return 0;
+        }
+    }
+
+    static String mb(long bytes) { return String.format("%.1f MB", bytes / 1048576.0); }
+
+    @Test
+    void loadsAWideTableWithABoundedBuffer() throws Exception {
+        Path f = pipeline(), log = work.resolve("load.log"), chk = work.resolve("chk");
+        String expected = checksum("ld_src");
+        Peak peak = new Peak();
+        long t0 = System.nanoTime();
+        Process p = arusWithHeap(log, HEAP, "run", f.toString(), "--checkpoints", chk.toString(), "--metrics-port", Integer.toString(METRICS));
+        boolean changed = false, killed = !KILL;
+        long changedAt = 0, deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(Math.max(5, ROWS / 20_000));
+        long expectedRows = ROWS;
+        try {
+            while (System.nanoTime() < deadline) {
+                assertTrue(p.isAlive(), "the pipeline died (exit " + (p.isAlive() ? "" : p.exitValue()) + ")\n" + tail(log));
+                peak.sample(p, chk);
+                long copied = targetRows();
+                // changes while the snapshot runs: updates, deletes and inserts across the whole table
+                if (!changed && copied >= ROWS / 4) {
+                    sql("ld_src", "UPDATE wide SET c_int01 = c_int01 + 1, c_txt01 = 'baru' WHERE id % 50 = 0",
+                            "DELETE FROM wide WHERE id % 997 = 0",
+                            insert(ROWS + 1, ROWS + 1000));
+                    expected = checksum("ld_src");
+                    expectedRows = Long.parseLong(expected.substring(0, expected.indexOf(' ')));
+                    changed = true;
+                    changedAt = copied;
+                }
+                // kill -9 once batches were spilled and a checkpoint holds them, in the middle of the snapshot
+                if (changed && !killed && peak.spilled > 0 && hasCheckpoint(chk) && copied < ROWS) {
+                    p.destroyForcibly().waitFor();
+                    System.out.printf("load: killed -9 at %,d target rows, %,.0f changes spilled so far%n", copied, peak.spilled);
+                    Thread.sleep(2_000);
+                    p = arusWithHeap(log, HEAP, "run", f.toString(), "--checkpoints", chk.toString(), "--restore", "latest",
+                            "--metrics-port", Integer.toString(METRICS));
+                    killed = true;
+                }
+                if (changed && killed && copied == expectedRows && checksum("ld_dst").equals(expected)) break;
+                Thread.sleep(1_000);
+            }
+            double seconds = (System.nanoTime() - t0) / 1e9;
+            peak.sample(p, chk);
+            assertEquals(expected, checksum("ld_dst"), "target differs from the source\n" + tail(log));
+            String orphans = MAX_BUFFERED == 0 ? "no" : one("ld_dst", "SELECT count(*) FROM arus_spill");
+            System.out.printf("load: %,d rows x 50 columns (%s) equal in %.0f s = %,.0f rows/s; heap -Xmx%s, max_buffered_rows %d, "
+                    + "parallelism %d, checkpoint every %s%n", ROWS, size("ld_src"), seconds, ROWS / seconds, HEAP, MAX_BUFFERED,
+                    PARALLELISM, INTERVAL);
+            System.out.printf("load: peak heap used %s, peak RSS %s, largest checkpoint %s, WAL held by the slot up to %s, "
+                    + "%,.0f changes spilled (last process), %s spilled rows left (orphans of the killed run); changes at %,d rows%n",
+                    mb(peak.heapKb * 1024), mb(peak.rssKb * 1024), mb(peak.checkpointBytes), mb(peak.slotWalBytes), peak.spilled,
+                    orphans, changedAt);
+        } finally {
+            p.destroy();
+            p.waitFor(30, TimeUnit.SECONDS);
+        }
+    }
+
+    static String tail(Path log) throws IOException {
+        List<String> lines = Files.readAllLines(log);
+        return String.join("\n", lines.subList(Math.max(0, lines.size() - 40), lines.size()));
+    }
+}

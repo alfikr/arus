@@ -39,7 +39,15 @@ import org.apache.flink.api.connector.sink2.Sink;
  *   foreign_keys: enforce                            # enforce | ignore: the sink's session skips foreign key checks
  *   commit_table: arus_commits                       # write_mode ordered: applied committables
  *   batch_size: 500
+ *   max_buffered_rows: 100000                        # changes per subtask held in memory; 0: no bound
+ *   spill_table: arus_spill                          # where a full buffer goes until its checkpoint completes
  * </pre>
+ *
+ * {@code max_buffered_rows} bounds the changes a sink subtask holds in memory between two checkpoints. A full buffer
+ * is written to {@code spill_table} in the target (created if missing) with its fields still protected, and applied
+ * to the target tables with the rest of the checkpoint, after it completes ({@link Spill}). A snapshot of a big table
+ * then needs memory for {@code max_buffered_rows} changes, not for everything read in one checkpoint interval; the
+ * price is that spilled changes are written twice.
  *
  * {@code write_mode: upsert} writes the last change per row of each checkpoint, in any order across rows.
  * {@code write_mode: ordered} writes every change in source order, so the target passes through the source's states
@@ -96,6 +104,9 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         if (!Set.of("enforce", "ignore").contains(c.string("foreign_keys", "enforce")))
             p.add(Problem.error(path + ".foreign_keys", "must be enforce or ignore"));
         if (c.integer("batch_size", 500) < 1) p.add(Problem.error(path + ".batch_size", "must be at least 1"));
+        if (maxBuffered(c) < 0) p.add(Problem.error(path + ".max_buffered_rows", "must be 0 (no bound) or more"));
+        else if (maxBuffered(c) == 0 && c.has("spill_table"))
+            p.add(Problem.warning(path + ".spill_table", "is used only when max_buffered_rows is more than 0"));
         String pw = c.reference("password");
         if (pw != null && !pw.isEmpty() && !Secrets.isReference(pw))
             p.add(Problem.warning(path + ".password", "written in the pipeline; use a reference such as ${env:DB_PASSWORD} "
@@ -116,7 +127,8 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                     + conn.getMetaData().getDatabaseProductVersion()));
             Dialect d = Dialect.of(c.string("url"));
             boolean evolve = c.string("schema_change", "fail").equals("evolve");
-            if (ordered(c)) checks.add(commitTableCheck(conn, d, c));
+            if (ordered(c)) checks.add(creatableCheck(conn, d, "commit table", commitTable(c)));
+            if (maxBuffered(c) > 0) checks.add(creatableCheck(conn, d, "spill table", spillTable(c)));
             if (foreignKeysIgnored(c)) {
                 String refused = sessionSetupRefused(conn, d, c);
                 checks.add(new ProbeResult.Check("foreign_keys: ignore", refused == null, refused == null
@@ -203,10 +215,13 @@ public final class JdbcSinkPlugin implements SinkPlugin {
 
     static String commitTable(Config c) { return c.string("commit_table", "arus_commits"); }
 
-    /** write_mode ordered: the commit table exists, or the sink can create it when the job is built. */
-    private static ProbeResult.Check commitTableCheck(Connection conn, Dialect d, Config c) throws SQLException {
-        String name = commitTable(c);
-        if (TargetCatalog.read(conn, d, name) != null) return new ProbeResult.Check("commit table " + name, true, "exists");
+    static String spillTable(Config c) { return c.string("spill_table", "arus_spill"); }
+
+    static int maxBuffered(Config c) { return c.integer("max_buffered_rows", 100_000); }
+
+    /** The commit table or the spill table exists, or the sink can create it when the job is built. */
+    private static ProbeResult.Check creatableCheck(Connection conn, Dialect d, String what, String name) throws SQLException {
+        if (TargetCatalog.read(conn, d, name) != null) return new ProbeResult.Check(what + " " + name, true, "exists");
         boolean may = true;
         if (d == Dialect.POSTGRES) {
             int i = name.indexOf('.');
@@ -217,7 +232,7 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                 }
             }
         }
-        return new ProbeResult.Check("commit table " + name, may, may ? "missing; created when the job is built"
+        return new ProbeResult.Check(what + " " + name, may, may ? "missing; created when the job is built"
                 : "missing, and the user may not create it");
     }
 
@@ -311,6 +326,7 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         String onDelete = c.string("on_delete", "delete");
         List<TablePlan> plans = new ArrayList<>();
         CommitMarks marks = null;
+        Spill spill = maxBuffered(c) > 0 ? Spill.of(d, spillTable(c)) : null;
         try (Connection conn = TargetCatalog.connect(c)) {
             for (Schema.Table s : ctx.schema().tables()) {
                 String tname = target(c, s.name());
@@ -344,6 +360,9 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                     st.execute(marks.create());
                 }
             }
+            if (spill != null) try (var st = conn.createStatement()) {
+                st.execute(spill.create());
+            }
         } catch (SQLException e) {
             throw new IllegalStateException("cannot read the target catalog: " + e.getMessage(), e);
         }
@@ -353,7 +372,7 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         conn.put("username", c.reference("username"));
         conn.put("password", c.reference("password") == null ? "" : c.reference("password"));
         return new JdbcSink(conn, plans, c.integer("batch_size", 500), ctx.wireSchema(), ctx.decryptor(), marks, sessionSetup(c, d),
-                c.string("on_truncate", "fail"));
+                c.string("on_truncate", "fail"), maxBuffered(c), spill);
     }
 
     @Override
