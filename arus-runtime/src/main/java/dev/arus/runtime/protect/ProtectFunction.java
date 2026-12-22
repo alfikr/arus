@@ -111,7 +111,7 @@ public final class ProtectFunction extends RichMapFunction<ArusRecord, ArusRecor
                 case ProtectPlan.SCRAMBLE -> {
                     String field = t.names()[i];
                     LogicalType type = t.plainTypes()[i];
-                    yield t.scramblers()[i].scramble(type, v, c -> crypto.scrambleBlock(field, type, v, c));
+                    yield t.scramblers()[i].scramble(type, v, (plain, c) -> crypto.scrambleBlock(field, plain, c));
                 }
                 case ProtectPlan.REDACT -> {
                     Redactor.Result res = redactors.get(t.name())[i].redact((String) v);

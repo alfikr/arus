@@ -57,10 +57,9 @@ public final class FieldCrypto {
 
     /**
      * Block {@code counter} of the keyed stream that scrambles one value of one field: HMAC with the token key over
-     * field, plaintext and counter, without Tink's key prefix (which is the same for every value).
+     * field, plaintext (of the value, or of one JSON leaf) and counter, without Tink's key prefix (which is the same for every value).
      */
-    byte[] scrambleBlock(String field, LogicalType type, Object value, int counter) {
-        byte[] plain = PlainCodec.encode(type, value);
+    byte[] scrambleBlock(String field, byte[] plain, int counter) {
         byte[] c = {(byte) (counter >>> 24), (byte) (counter >>> 16), (byte) (counter >>> 8), (byte) counter};
         try {
             byte[] mac = keys.token.computeMac(concat(ad("\u0000scramble:" + field), concat(c, plain)));

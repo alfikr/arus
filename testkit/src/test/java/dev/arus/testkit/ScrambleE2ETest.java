@@ -8,6 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -54,12 +57,15 @@ class ScrambleE2ETest {
             st.execute("CREATE DATABASE sc_dst");
         }
         String table = "CREATE TABLE public.people (id bigint PRIMARY KEY, name varchar(40) NOT NULL, email text, "
-                + "phone text, card varchar(19), born date, salary numeric(12,2), joined timestamptz(6))";
+                + "phone text, card varchar(19), born date, salary numeric(12,2), joined timestamptz(6), profile jsonb)";
         for (String db : List.of("sc_src", "sc_dst")) sql(db, table);
         // 100 distinct e-mails over 500 rows, so equal values can be seen to scramble equally
         sql("sc_src", "INSERT INTO people SELECT g, 'Budi Santoso ' || g, 'user' || (g % 100) || '@contoh.co.id', "
                 + "'0812' || lpad(g::text, 8, '0'), '4111-' || lpad((g * 7919 % 10000)::text, 4, '0') || '-1111-' || lpad(g::text, 4, '0'), "
-                + "date '1980-01-01' + g * 13, (g * 1234.5)::numeric(12,2), timestamptz '2026-01-01 00:00:00+00' + g * interval '1 hour' "
+                + "date '1980-01-01' + g * 13, (g * 1234.5)::numeric(12,2), timestamptz '2026-01-01 00:00:00+00' + g * interval '1 hour', "
+                + "jsonb_build_object('nik', '3201' || lpad(g::text, 12, '0'), 'email', 'user' || (g % 100) || '@contoh.co.id', "
+                + "'since', (date '2020-01-01' + g)::text, 'segment', CASE WHEN g % 2 = 0 THEN 'gold' ELSE 'silver' END, "
+                + "'limits', jsonb_build_array(g * 10, 5.25), 'active', g % 3 = 0) "
                 + "FROM generate_series(1, " + ROWS + ") g");
     }
 
@@ -106,6 +112,7 @@ class ScrambleE2ETest {
                       card: { mode: scramble, keep_last: 4 }
                       born: { mode: scramble, shift_days: 90 }
                       salary: scramble
+                      profile: { mode: scramble, keys: [nik, email, since] }
                 sink:
                   id: sink
                   type: jdbc
@@ -117,15 +124,25 @@ class ScrambleE2ETest {
         return f;
     }
 
-    record Person(String name, String email, String phone, String card, LocalDate born, BigDecimal salary, String joined) {}
+    record Person(String name, String email, String phone, String card, LocalDate born, BigDecimal salary, String joined,
+                  JsonNode profile) {}
+
+    static final ObjectMapper JSON = new ObjectMapper();
 
     static Map<Long, Person> people(String db) throws SQLException {
         Map<Long, Person> out = new HashMap<>();
         try (Connection c = pg(db); Statement st = c.createStatement();
-             ResultSet rs = st.executeQuery("SELECT id, name, email, phone, card, born, salary, joined::text FROM people")) {
-            while (rs.next())
+             ResultSet rs = st.executeQuery("SELECT id, name, email, phone, card, born, salary, joined::text, profile::text FROM people")) {
+            while (rs.next()) {
+                JsonNode profile;
+                try {
+                    profile = rs.getString(9) == null ? null : JSON.readTree(rs.getString(9));
+                } catch (java.io.IOException e) {
+                    throw new SQLException(e);
+                }
                 out.put(rs.getLong(1), new Person(rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
-                        rs.getObject(6, LocalDate.class), rs.getBigDecimal(7), rs.getString(8)));
+                        rs.getObject(6, LocalDate.class), rs.getBigDecimal(7), rs.getString(8), profile));
+            }
         }
         return out;
     }
@@ -157,6 +174,22 @@ class ScrambleE2ETest {
             if (d.salary.scale() != s.salary.scale() || d.salary.precision() != s.salary.precision())
                 out.add(id + " salary " + d.salary + " for " + s.salary);
             if (!s.joined.equals(d.joined)) out.add(id + " joined is not scrambled and must be copied");
+            // jsonb: the keys listed are scrambled, the rest of the document is as it was
+            if (s.profile == null || d.profile == null) {
+                if (s.profile != d.profile) out.add(id + " profile null on one side");
+                return;
+            }
+            for (String k : List.of("nik", "email")) {
+                String a = s.profile.path(k).asText(), b = d.profile.path(k).asText();
+                if (!shape(a).equals(shape(b)) || a.equals(b)) out.add(id + " profile." + k + ": " + b);
+            }
+            long since = Math.abs(ChronoUnit.DAYS.between(LocalDate.parse(s.profile.path("since").asText()),
+                    LocalDate.parse(d.profile.path("since").asText())));
+            if (since < 1 || since > 30) out.add(id + " profile.since shifted " + since + " days");
+            ObjectNode rest = s.profile.deepCopy(), restD = d.profile.deepCopy();
+            rest.remove(List.of("nik", "email", "since"));
+            restD.remove(List.of("nik", "email", "since"));
+            if (!rest.equals(restD)) out.add(id + " profile outside the keys changed: " + restD);
         });
         return out.size() > 20 ? out.subList(0, 20) : out;
     }
@@ -188,7 +221,9 @@ class ScrambleE2ETest {
                     "UPDATE people SET salary = salary + 1 WHERE id <= 50",                     // name stays: so must its scramble
                     "UPDATE people SET email = 'baru' || id || '@mail.example' WHERE id BETWEEN 51 AND 60",
                     "INSERT INTO people VALUES (9001, 'Siti Aminah', 'user7@contoh.co.id', '081377776666', "
-                            + "'5500-0000-0000-0004', date '1995-08-17', 99.5, now())",
+                            + "'5500-0000-0000-0004', date '1995-08-17', 99.5, now(), '{\"nik\": \"3201999999990001\", "
+                            + "\"email\": \"siti@contoh.co.id\", \"since\": \"2024-02-29\", \"segment\": \"new\"}')",
+                    "UPDATE people SET profile = jsonb_set(profile, '{segment}', '\"platinum\"') WHERE id BETWEEN 61 AND 70",
                     "DELETE FROM people WHERE id BETWEEN 101 AND 105");
             long end = System.nanoTime() + Duration.ofSeconds(120).toNanos();
             List<String> changes = List.of("not compared");
@@ -211,6 +246,15 @@ class ScrambleE2ETest {
             assertFalse(before.get(id).salary.equals(dst.get(id).salary), "the new salary scrambles anew");
         }
         assertFalse(before.get(51L).email.equals(dst.get(51L).email));
+        for (long id = 61; id <= 70; id++) {
+            assertEquals("platinum", dst.get(id).profile.path("segment").asText());
+            assertEquals(before.get(id).profile.path("nik"), dst.get(id).profile.path("nik"), "the nik under it scrambles as before");
+        }
+        // jsonb leaves scramble on their own: equal e-mails in profile give equal scrambles too
+        Map<String, Set<String>> byProfileEmail = new HashMap<>();
+        src.forEach((id, s) -> byProfileEmail.computeIfAbsent(s.profile.path("email").asText(), x -> new HashSet<>())
+                .add(dst.get(id).profile.path("email").asText()));
+        assertTrue(byProfileEmail.values().stream().allMatch(x -> x.size() == 1), "one scramble per profile e-mail");
         // equal values scramble equally, the inserted row's e-mail included
         Map<String, Set<String>> byEmail = new HashMap<>();
         src.forEach((id, s) -> byEmail.computeIfAbsent(s.email, x -> new HashSet<>()).add(dst.get(id).email));
@@ -219,8 +263,12 @@ class ScrambleE2ETest {
         assertTrue(byEmail.size() > 90, "many e-mails: " + byEmail.size());
 
         // no plaintext of a scrambled field in the checkpoint files (scrambled values keep no word of the source's)
-        List<String> samples = new ArrayList<>(List.of("Budi Santoso", "Siti Aminah", "@contoh.co.id", "@mail.example", "081377776666"));
-        for (int i = 1; i <= 30; i++) samples.add("0812" + String.format("%08d", i));
+        List<String> samples = new ArrayList<>(List.of("Budi Santoso", "Siti Aminah", "@contoh.co.id", "@mail.example", "081377776666",
+                "3201999999990001"));
+        for (int i = 1; i <= 30; i++) {
+            samples.add("0812" + String.format("%08d", i));
+            samples.add("3201" + String.format("%012d", i));
+        }
         List<Path> files;
         try (Stream<Path> w = Files.walk(chk)) {
             files = w.filter(Files::isRegularFile).toList();

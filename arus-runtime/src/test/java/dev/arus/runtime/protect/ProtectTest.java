@@ -218,7 +218,7 @@ class ProtectTest {
     }
 
     /** A fixed stream of 9s: every digit draw gives 9, a leading digit 1, a shift +/- 10 days. */
-    static final java.util.function.IntFunction<byte[]> NINES = c -> {
+    static final Scrambler.Keyed NINES = (plain, c) -> {
         byte[] b = new byte[32];
         Arrays.fill(b, (byte) 9);
         return b;
@@ -254,21 +254,50 @@ class ProtectTest {
     @Test
     void scrambleIsKeyedAndDeterministic() throws Exception {
         Scrambler s = new Scrambler(0, 0, 0);
-        java.util.function.Function<String, Object> nik = v -> s.scramble(TEXT, v, c -> crypto.scrambleBlock("nik", TEXT, v, c));
+        java.util.function.Function<String, Object> nik = v -> s.scramble(TEXT, v, (b, c) -> crypto.scrambleBlock("nik", b, c));
         Object a = nik.apply("3201010101010001");
         assertEquals(a, nik.apply("3201010101010001"), "same value, same column: same result");
         assertTrue(a.toString().matches("\\d{16}"));
         assertNotEquals("3201010101010001", a);
-        assertNotEquals(a, s.scramble(TEXT, "3201010101010001", c -> crypto.scrambleBlock("ktp", TEXT, "3201010101010001", c)),
+        assertNotEquals(a, s.scramble(TEXT, "3201010101010001", (b, c) -> crypto.scrambleBlock("ktp", b, c)),
                 "another column scrambles differently");
         FieldCrypto other = new FieldCrypto(Keyring.parse(Keyring.generate()));
-        assertNotEquals(a, s.scramble(TEXT, "3201010101010001", c -> other.scrambleBlock("nik", TEXT, "3201010101010001", c)),
+        assertNotEquals(a, s.scramble(TEXT, "3201010101010001", (b, c) -> other.scrambleBlock("nik", b, c)),
                 "another key scrambles differently");
         // long text draws past the first block
         String longText = "x".repeat(500);
-        Object l = s.scramble(TEXT, longText, c -> crypto.scrambleBlock("note", TEXT, longText, c));
+        Object l = s.scramble(TEXT, longText, (b, c) -> crypto.scrambleBlock("note", b, c));
         assertTrue(l.toString().matches("[a-z]{500}"));
         assertTrue(l.toString().chars().distinct().count() > 20);
+    }
+
+    static final LogicalType JSONB = LogicalType.of(Kind.JSON);
+
+    @Test
+    void scrambleJsonKeepsStructure() throws Exception {
+        String doc = "{\"nik\":\"3201010101010001\",\"email\":\"budi@mail.co\",\"age\":42,\"score\":7.50,"
+                + "\"vip\":true,\"note\":null,\"born\":\"1990-05-15\",\"seen\":\"2026-01-11T10:15:30+07:00\","
+                + "\"tags\":[\"Abc\",12],\"addr\":{\"city\":\"Bandung\",\"zip\":\"40111\"}}";
+        assertEquals("{\"nik\":\"9999999999999999\",\"email\":\"jjjj@jjjj.jj\",\"age\":19,\"score\":1.99,"
+                + "\"vip\":true,\"note\":null,\"born\":\"1990-05-05\",\"seen\":\"2026-01-01T10:15:30+07:00\","
+                + "\"tags\":[\"Jjj\",19],\"addr\":{\"city\":\"Jjjjjjj\",\"zip\":\"99999\"}}",
+                new Scrambler(0, 0, 0).scramble(JSONB, doc, NINES));
+        // keys: only those values, at any depth, with their whole subtree
+        assertEquals("{\"nik\":\"9999999999999999\",\"email\":\"budi@mail.co\",\"addr\":{\"city\":\"Jjjjjjj\",\"zip\":\"40111\"},"
+                        + "\"x\":{\"nik\":[\"999\",{\"a\":\"j\"}]}}",
+                new Scrambler(0, 0, 0, List.of("nik", "city")).scramble(JSONB,
+                        "{\"nik\":\"3201010101010001\",\"email\":\"budi@mail.co\",\"addr\":{\"city\":\"Bandung\",\"zip\":\"40111\"},"
+                                + "\"x\":{\"nik\":[\"123\",{\"a\":\"b\"}]}}", NINES));
+        // each leaf on its own: the same e-mail scrambles the same in any document and as a text column
+        Scrambler s = new Scrambler(0, 0, 0);
+        Scrambler.Keyed k = (b, c) -> crypto.scrambleBlock("profile", b, c);
+        var m = new com.fasterxml.jackson.databind.ObjectMapper();
+        String a = m.readTree(s.scramble(JSONB, "{\"email\":\"budi@mail.co\",\"n\":1}", k).toString()).get("email").asText();
+        String b = m.readTree(s.scramble(JSONB, "[{\"other\":\"budi@mail.co\"}]", k).toString()).get(0).get("other").asText();
+        assertEquals(a, b);
+        assertNotEquals("budi@mail.co", a);
+        // not JSON at all: scrambled as text
+        assertEquals("jjj jjjj", s.scramble(JSONB, "not json", NINES));
     }
 
     static final Schema PEOPLE = Schema.builder()
@@ -279,6 +308,7 @@ class ProtectTest {
             .field("born", LogicalType.of(Kind.DATE), true)
             .field("salary", LogicalType.decimal(12, 2), true)
             .field("vip", LogicalType.of(Kind.BOOLEAN), true)
+            .field("profile", LogicalType.of(Kind.JSON), true)
             .primaryKey("id")
             .build();
 
@@ -286,7 +316,8 @@ class ProtectTest {
     void planScramblesInPlace() {
         ProtectPlan.Result r = ProtectPlan.plan("p", PEOPLE, Map.of(), protect(Map.of(
                 "name", "scramble", "phone", Map.of("mode", "scramble", "keep_first", 4),
-                "born", Map.of("mode", "scramble", "shift_days", 90), "salary", "scramble"), null));
+                "born", Map.of("mode", "scramble", "shift_days", 90), "salary", "scramble",
+                "profile", Map.of("mode", "scramble", "keys", List.of("nik", "email"))), null));
         assertEquals(List.of(), r.problems());
         Schema.Table t = r.plan().outputSchema().table("public.people");
         assertEquals(LogicalType.string(80), t.field("name").type(), "the type, length bound included, stays");
@@ -297,6 +328,8 @@ class ProtectTest {
         ProtectPlan.TablePlan tp = r.plan().tables.get("public.people");
         assertEquals(new Scrambler(4, 0, Scrambler.DEFAULT_SHIFT_DAYS), tp.scramblers()[2]);
         assertEquals(new Scrambler(0, 0, 90), tp.scramblers()[3]);
+        assertEquals(new Scrambler(0, 0, Scrambler.DEFAULT_SHIFT_DAYS, List.of("nik", "email")), tp.scramblers()[6]);
+        assertEquals(LogicalType.of(Kind.JSON), t.field("profile").type());
         // scrambled values stay readable: a filter may use them
         assertDoesNotThrow(() -> dev.arus.runtime.expr.Expr.compile("phone LIKE '0812%'", t.fields(), dev.arus.runtime.expr.Expr.Use.FILTER));
     }
@@ -308,6 +341,8 @@ class ProtectTest {
         assertTrue(err.apply(Map.of("id", "scramble")).contains("cannot be scrambled"));
         assertTrue(err.apply(Map.of("vip", "scramble", "id", "deterministic")).contains("scramble applies to text"));
         assertTrue(err.apply(Map.of("mode", "scramble", "shift_days", 10)).contains("shift_days applies to dates"));
+        assertTrue(err.apply(Map.of("mode", "scramble", "keys", List.of("a"))).contains("keys applies to JSON fields"));
+        assertTrue(err.apply(Map.of("mode", "scramble", "keys", List.of())).contains("non-empty list"));
         assertTrue(err.apply(Map.of("mode", "token", "keep_last", 4)).contains("keep_last applies to mode scramble"));
         assertTrue(err.apply(Map.of("mode", "scramble", "keep_last", -1)).contains("whole number"));
         assertTrue(errors(ProtectPlan.plan("p", PEOPLE, Map.of(), protect(Map.of("born", Map.of("mode", "scramble",
@@ -319,16 +354,21 @@ class ProtectTest {
         Map<String, Map<String, ProtectPlan.Rule>> catalog = Map.of("public.people", Map.of(
                 "phone", new ProtectPlan.Rule("scramble", List.of(), 0, 4, 0),
                 "name", ProtectPlan.Rule.of("redact"),
-                "born", new ProtectPlan.Rule("scramble", List.of(), 0, 0, 60)));
+                "born", new ProtectPlan.Rule("scramble", List.of(), 0, 0, 60),
+                "profile", new ProtectPlan.Rule("scramble", List.of(), 0, 0, 0, List.of("nik"))));
         for (var ok : List.of(Map.<String, Object>of("name", "scramble"), Map.<String, Object>of("phone", "token"),
                 Map.<String, Object>of("phone", Map.of("mode", "scramble", "keep_last", 2)),
-                Map.<String, Object>of("born", Map.of("mode", "scramble", "shift_days", 365))))
+                Map.<String, Object>of("born", Map.of("mode", "scramble", "shift_days", 365)),
+                Map.<String, Object>of("profile", Map.of("mode", "scramble", "keys", List.of("nik", "email"))),
+                Map.<String, Object>of("profile", "scramble")))
             assertEquals(List.of(), errors(ProtectPlan.plan("p", PEOPLE, catalog, protect(ok, null))), ok.toString());
         for (var bad : List.of(Map.<String, Object>of("phone", "deterministic"), Map.<String, Object>of("phone", "redact")))
             assertTrue(errors(ProtectPlan.plan("p", PEOPLE, catalog, protect(bad, null))).get(0).contains("may only tighten"), bad.toString());
         for (var bad : List.of(Map.<String, Object>of("phone", Map.of("mode", "scramble", "keep_last", 6)),
                 Map.<String, Object>of("born", "scramble")))
             assertTrue(errors(ProtectPlan.plan("p", PEOPLE, catalog, protect(bad, null))).get(0).contains("keep less and shift further"), bad.toString());
+        assertTrue(errors(ProtectPlan.plan("p", PEOPLE, catalog, protect(Map.of("profile", Map.of("mode", "scramble",
+                "keys", List.of("email"))), null))).get(0).contains("may add keys, not remove them"));
     }
 
     @Test

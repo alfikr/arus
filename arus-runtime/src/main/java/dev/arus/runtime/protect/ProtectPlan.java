@@ -24,6 +24,7 @@ import java.util.Map;
  *     complaint: { mode: redact, patterns: [nik, card, email, phone] }
  *     phone: { mode: scramble, keep_first: 4 } # fake value of the same type and shape
  *     birth_date: { mode: scramble, shift_days: 90 }
+ *     profile: { mode: scramble, keys: [nik, email] } # jsonb: only the values under these keys
  *   derive:                                  # expressions over plaintext (dev.arus.runtime.expr)
  *     card_bin: "SUBSTRING(card_number FROM 1 FOR 6)"
  * </pre>
@@ -33,14 +34,20 @@ public final class ProtectPlan implements Serializable {
 
     /**
      * A mark: mode {@code drop}, {@code redact} (with patterns), {@code scramble} (with what it keeps) or one of the
-     * encryption modes. {@code shiftDays} 0 means the default.
+     * encryption modes. {@code shiftDays} 0 means the default; {@code keys} (JSON) empty means every leaf.
      */
-    public record Rule(String mode, List<String> patterns, int keepFirst, int keepLast, int shiftDays) implements Serializable {
+    public record Rule(String mode, List<String> patterns, int keepFirst, int keepLast, int shiftDays, List<String> keys)
+            implements Serializable {
         public Rule {
             patterns = patterns == null ? List.of() : List.copyOf(patterns);
+            keys = keys == null ? List.of() : List.copyOf(keys);
         }
 
-        public Rule(String mode, List<String> patterns) { this(mode, patterns, 0, 0, 0); }
+        public Rule(String mode, List<String> patterns) { this(mode, patterns, 0, 0, 0, List.of()); }
+
+        public Rule(String mode, List<String> patterns, int keepFirst, int keepLast, int shiftDays) {
+            this(mode, patterns, keepFirst, keepLast, shiftDays, List.of());
+        }
 
         static Rule of(String mode) { return new Rule(mode, List.of()); }
 
@@ -168,18 +175,22 @@ public final class ProtectPlan implements Serializable {
                 scr.add(null);
                 if (m == Protection.Mode.SCRAMBLE) {
                     LogicalType.Kind k = f.type().kind();
+                    boolean json = k == LogicalType.Kind.JSON;
                     if (!Scrambler.supports(k))
-                        p.add(Problem.error(at, "scramble applies to text, INT, BIGINT, DECIMAL, DATE and timestamps; "
+                        p.add(Problem.error(at, "scramble applies to text, JSON, INT, BIGINT, DECIMAL, DATE and timestamps; "
                                 + t.name() + "." + f.name() + " is " + f.type()));
+                    else if (!json && !r.keys().isEmpty())
+                        p.add(Problem.error(at + ".keys", "keys applies to JSON fields; " + t.name() + "." + f.name()
+                                + " is " + f.type()));
                     else if (Scrambler.temporal(k) && (r.keepFirst() > 0 || r.keepLast() > 0))
                         p.add(Problem.error(at, "keep_first and keep_last apply to text and numbers; " + t.name() + "."
                                 + f.name() + " is " + f.type() + ", which scramble shifts by up to shift_days"));
-                    else if (!Scrambler.temporal(k) && r.shiftDays() > 0)
-                        p.add(Problem.error(at + ".shift_days", "shift_days applies to dates and timestamps; " + t.name()
+                    else if (!Scrambler.temporal(k) && !json && r.shiftDays() > 0)
+                        p.add(Problem.error(at + ".shift_days", "shift_days applies to dates, timestamps and JSON; " + t.name()
                                 + "." + f.name() + " is " + f.type()));
                     needsKey = true;
                     ops.add(SCRAMBLE); pats.add(null);
-                    scr.set(scr.size() - 1, new Scrambler(r.keepFirst(), r.keepLast(), r.shift()));
+                    scr.set(scr.size() - 1, new Scrambler(r.keepFirst(), r.keepLast(), r.shift(), r.keys()));
                     fieldsOut.add(new Schema.Field(f.name(), f.type(), f.nullable(), new Protection(m, f.type())));
                 } else if (m == Protection.Mode.REDACT) {
                     if (f.type().kind() != LogicalType.Kind.STRING && f.type().kind() != LogicalType.Kind.JSON)
@@ -306,10 +317,11 @@ public final class ProtectPlan implements Serializable {
         String mode;
         List<String> patterns = List.of();
         int keepFirst = 0, keepLast = 0, shiftDays = 0;
+        List<String> keys = List.of();
         if (v instanceof String s) mode = s;
         else if (v instanceof Map<?, ?> m) {
             for (Object k : m.keySet())
-                if (!List.of("mode", "patterns", "keep_first", "keep_last", "shift_days").contains(String.valueOf(k)))
+                if (!List.of("mode", "patterns", "keep_first", "keep_last", "shift_days", "keys").contains(String.valueOf(k)))
                     p.add(Problem.error(at + "." + k, "unknown key"));
             mode = m.get("mode") == null ? "randomized" : String.valueOf(m.get("mode"));
             Object ps = m.get("patterns");
@@ -318,8 +330,11 @@ public final class ProtectPlan implements Serializable {
             keepFirst = count(at + ".keep_first", m.get("keep_first"), 0, 64, p);
             keepLast = count(at + ".keep_last", m.get("keep_last"), 0, 64, p);
             shiftDays = count(at + ".shift_days", m.get("shift_days"), 1, 36_500, p);
+            Object ks = m.get("keys");
+            if (ks instanceof List<?> l && !l.isEmpty()) keys = l.stream().map(String::valueOf).toList();
+            else if (ks != null) p.add(Problem.error(at + ".keys", "must be a non-empty list of JSON keys"));
             if (!mode.equals("scramble"))
-                for (String k : List.of("keep_first", "keep_last", "shift_days"))
+                for (String k : List.of("keep_first", "keep_last", "shift_days", "keys"))
                     if (m.containsKey(k)) p.add(Problem.error(at + "." + k, k + " applies to mode scramble"));
         } else {
             p.add(Problem.error(at, "must be a mode or { mode: ..., patterns: [...] }"));
@@ -330,7 +345,7 @@ public final class ProtectPlan implements Serializable {
             return null;
         }
         if (!patterns.isEmpty() && !mode.equals("redact")) p.add(Problem.error(at + ".patterns", "patterns apply to mode redact"));
-        return new Rule(mode, patterns, keepFirst, keepLast, shiftDays);
+        return new Rule(mode, patterns, keepFirst, keepLast, shiftDays, keys);
     }
 
     /** A whole number in [min, max], or 0 when absent. */
@@ -364,6 +379,12 @@ public final class ProtectPlan implements Serializable {
             p.add(Problem.error(at, "the catalog scrambles " + column + " keeping " + catalog.keepFirst() + " first and "
                     + catalog.keepLast() + " last characters, shifting dates up to " + catalog.shift() + " days; a "
                     + "pipeline may keep less and shift further, not keep more or shift less"));
+            return catalog;
+        }
+        if (c.equals("scramble") && q.equals("scramble") && !pipeline.keys().isEmpty()
+                && (catalog.keys().isEmpty() || !pipeline.keys().containsAll(catalog.keys()))) {
+            p.add(Problem.error(at + ".keys", "the catalog scrambles " + (catalog.keys().isEmpty() ? "every value of "
+                    + column : column + " under " + catalog.keys()) + "; a pipeline may add keys, not remove them"));
             return catalog;
         }
         if (c.equals("redact") && q.equals("redact") && !pipeline.patterns().containsAll(catalog.patterns().isEmpty()
