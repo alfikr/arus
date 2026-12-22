@@ -8,6 +8,15 @@ public interface SinkPlugin extends ConnectorPlugin {
     /** Whether the sink can take records of this schema without losing information (spec §5.8). */
     List<Problem> acceptsSchema(Config config, Schema schema);
 
+    /**
+     * {@link #acceptsSchema(Config, Schema)} knowing the sink's parallelism: changes of rows that go to different
+     * subtasks reach the target in different transactions, which some targets cannot take (constraints across rows).
+     * Defaults to the call without it, so existing plugins keep working.
+     */
+    default List<Problem> acceptsSchema(Config config, Schema schema, int parallelism) {
+        return acceptsSchema(config, schema);
+    }
+
     Sink<ArusRecord> createSink(ConnectorContext ctx);
 
     /**

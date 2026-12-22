@@ -47,7 +47,7 @@ import org.apache.kafka.connect.source.SourceRecord;
  */
 final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord> {
     private static final long serialVersionUID = 1L;
-    private static final String[] OP_NAMES = {"snapshot", "insert", "update", "delete"};
+    private static final String[] OP_NAMES = {"snapshot", "insert", "update", "delete", "truncate"};
 
     private final Schema schema;
     private final Set<ArusRecord.Op> listen;
@@ -71,9 +71,9 @@ final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord>
 
     /** Called by {@link MeteredSource} on the task, before the reader starts. */
     void open(MetricGroup metrics) {
-        skipped = new Counter[4];
-        records = new Counter[4];
-        for (int i = 0; i < 4; i++) {
+        skipped = new Counter[OP_NAMES.length];
+        records = new Counter[OP_NAMES.length];
+        for (int i = 0; i < OP_NAMES.length; i++) {
             skipped[i] = metrics.addGroup("op", OP_NAMES[i]).counter("cdc_skipped_total");
             records[i] = metrics.addGroup("op", OP_NAMES[i]).counter("cdc_records_total");
         }
@@ -86,6 +86,7 @@ final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord>
             case CREATE -> 1;
             case UPDATE -> 2;
             case DELETE -> 3;
+            case TRUNCATE -> 4;
         };
     }
 
@@ -105,6 +106,14 @@ final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord>
         String table = source.getString("schema") + "." + source.getString("table");
         Schema.Table t = schema.table(table);
         if (t == null) return;
+        if (op == ArusRecord.Op.TRUNCATE) {
+            // no row: values all NULL, the table as record id (truncate.handling.mode include)
+            Long lsn = source.getInt64("lsn"), ts = source.getInt64("ts_ms");
+            if (records != null) records[opIndex(op)].inc();
+            out.collect(new ArusRecord(table, op, new Object[t.fields().size()], null, table, ArusRecord.NO_TIME,
+                    lsn == null ? null : String.format("%016X", lsn), ts == null ? ArusRecord.NO_TIME : ts, false));
+            return;
+        }
         Struct after = value.getStruct("after"), before = value.getStruct("before");
         Struct main = op == ArusRecord.Op.DELETE ? before : after;
         Long lsn = source.getInt64("lsn");

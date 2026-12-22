@@ -82,6 +82,9 @@ public final class ProtectFunction extends RichMapFunction<ArusRecord, ArusRecor
     public ArusRecord map(ArusRecord r) {
         ProtectPlan.TablePlan t = plan.tables.get(r.table());
         if (t == null) return r;
+        if (r.op() == ArusRecord.Op.TRUNCATE)   // no row to protect: the protected width, all NULL
+            return new ArusRecord(r.table(), r.op(), new Object[t.names().length], null, r.recordId(), r.eventTime(),
+                    r.position(), r.committedAt(), r.snapshot());
         Object[] values = row(t, r.values(), true);
         Object[] before = r.before() == null ? null : row(t, r.before(), false);
         String id = r.recordId();

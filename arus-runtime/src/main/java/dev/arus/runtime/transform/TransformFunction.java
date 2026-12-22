@@ -60,6 +60,12 @@ public final class TransformFunction extends RichFlatMapFunction<ArusRecord, Aru
             out.collect(r);
             return;
         }
+        if (r.op() == ArusRecord.Op.TRUNCATE) {
+            // no row to filter or compute: the table's output width, all NULL
+            out.collect(new ArusRecord(r.table(), r.op(), new Object[c.copy.length], null, r.recordId(), r.eventTime(),
+                    r.position(), r.committedAt(), r.snapshot()));
+            return;
+        }
         if (c.where != null) {
             if (r.op() == ArusRecord.Op.DELETE || passes(c.where, r.values())) out.collect(r);
             else if (r.op() == ArusRecord.Op.UPDATE)

@@ -183,7 +183,7 @@ public final class Compiler {
             return c;
         }
         if (!protection(def, c, snk, nodeDefs, p)) return c;
-        p.addAll(((SinkPlugin) c.sink.plugin()).acceptsSchema(c.sinkConfig, c.sinkSchema));
+        p.addAll(((SinkPlugin) c.sink.plugin()).acceptsSchema(c.sinkConfig, c.sinkSchema, c.sinkParallelism));
 
         checkReplication(def, c, src, snk, p);
         return c;

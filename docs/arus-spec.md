@@ -239,7 +239,7 @@ source:
   type: cdc
   connector: arus.cdc-postgres@1.2.0   # plugin connector (§5.7), dibangun di atas Flink CDC
   tables: [public.transactions]
-  operations: [snapshot, insert, update]   # pilihan: snapshot, insert, update, delete (setara skipped.operations Debezium)
+  operations: [snapshot, insert, update]   # pilihan: snapshot, insert, update, delete, truncate (setara skipped.operations Debezium)
   snapshot: { mode: initial }    # initial | never  (urutan saat snapshot: Lampiran D.10)
   slot: { name: arus_trx, warn_lag_mb: 512, critical_lag_mb: 4096, warn_inactive_min: 15 }
 ```
@@ -366,7 +366,7 @@ source:
   type: cdc
   connector: arus.cdc-postgres@1.2.0
   tables: [public.orders, public.order_items]
-  operations: [snapshot, insert, update, delete]
+  operations: [snapshot, insert, update, delete, truncate]
   snapshot: { mode: initial }
 sink:
   type: jdbc
@@ -375,7 +375,10 @@ sink:
   upsert_key: primary_key             # default: primary key sumber
   on_delete: delete                   # delete | soft_delete | ignore
   soft_delete_column: null            # wajib diisi bila on_delete = soft_delete
+  on_truncate: fail                   # fail | delete | ignore
   schema_change: fail                 # fail | evolve | ignore
+  write_mode: upsert                  # upsert | ordered (arus.jdbc)
+  foreign_keys: enforce               # enforce | ignore (arus.jdbc)
 ```
 
 **Apa yang tidak berlaku.**
@@ -389,11 +392,20 @@ sink:
   - `soft_delete` mengisi `soft_delete_column` dengan waktu commit sumber;
   - `ignore` membiarkan baris tujuan.
 - Compiler WAJIB memperingatkan bila source tidak mendengar `delete` sementara sink memakai `on_delete: delete`, karena tujuan akan diam-diam berbeda dari sumber.
+- `truncate` (`ArusRecord.Op.TRUNCATE`, tanpa baris) mengikuti `on_truncate` sink:
+  - `fail` (bawaan): pipeline berhenti dengan status `TRUNCATED`, supaya tujuan tidak diam-diam menyimpan baris yang sudah tidak ada di sumber;
+  - `delete` menghapus semua baris tujuan seperti `on_delete` menghapus satu baris, berurutan dengan perubahan lain tabel itu. Karena baris satu tabel tersebar di semua subtask sink, ini butuh parallelism sink 1;
+  - `ignore` membiarkan baris tujuan.
 - Untuk sink Kafka, `upsert_key` menjadi key pesan dan `delete` menjadi *tombstone*, supaya topik compacted mencerminkan isi tabel.
 
 **Urutan per baris.** Dua perubahan pada baris yang sama WAJIB ditulis sesuai urutan commit-nya.
 - Compiler WAJIB menyisipkan partisi per `upsert_key` sebelum sink yang berjalan paralel, atau setelah node yang mengubah partisi.
 - Source WAJIB menjamin urutan per key itu (`ordering` di §5.7). Ini aturan yang sama dengan urutan per subject di §5.4, dengan primary key sebagai kuncinya.
+
+**Constraint antarbaris di tujuan.** Upsert per `upsert_key` hanya menjaga urutan per baris. Constraint UNIQUE selain primary key dan foreign key di tujuan bisa menolak keadaan antara yang tidak pernah ada di sumber: dua baris bertukar nilai unik, atau baris anak tiba sebelum induknya di subtask lain.
+- Sink WAJIB menyebut constraint seperti itu saat validasi (`acceptsSchema` dengan parallelism sink) dan `probe`. Kombinasi yang pasti gagal (FK antara dua tabel yang direplikasi dengan lebih dari satu subtask sink) adalah error.
+- `write_mode: ordered` (`arus.jdbc`) menulis setiap perubahan sesuai urutan commit sumber dengan satu subtask sink, sehingga constraint yang juga ditegakkan sumber terpenuhi di setiap statement. Checkpoint yang sudah diterapkan dicatat di tujuan, supaya commit ulang sesudah restore tidak memutar ulang urutannya.
+- `foreign_keys: ignore` (`arus.jdbc`) mematikan pengecekan foreign key di session sink.
 
 **Snapshot.** Sink upsert tidak bergantung pada urutan baris snapshot. Flink CDC menormalkan perubahan selama chunk dibaca per primary key, sehingga setiap baris berakhir di nilai terbarunya.
 - Sink WAJIB berkapabilitas `idempotent_upsert` atau `exactly_once` (§5.7).
