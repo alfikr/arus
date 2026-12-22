@@ -229,10 +229,13 @@ public final class Main {
         long monitorEvery = Long.parseLong(opt(args, "--monitor-interval", "30")) * 1000L;
         String metricsPort = opt(args, "--metrics-port", null);
 
+        Path tmp = RunTmp.create();
         while (true) {
             Integer lost = checkSourceBeforeStart(c, restore != null);
             if (lost != null) return lost;
             Configuration conf = new Configuration();
+            // per process, so what a killed process leaves (Flink's RPC jar) is removed by the next run (RunTmp)
+            conf.setString("io.tmp.dirs", tmp.toString());
             jobConfig(conf, def, checkpoints.toUri().toString());
             conf.setString("taskmanager.numberOfTaskSlots", String.valueOf(Math.max(4, def.runtime().parallelism() + 1)));
             if (metricsPort != null) {

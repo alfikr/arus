@@ -21,6 +21,14 @@
   <build>
     <plugins>
       <plugin>
+        <!-- The shaded JAR replaces the main artifact. Without forceCreation an unchanged module keeps the previous
+             shaded JAR as the main artifact, shade reads it again, and its old copies of the engine classes win over
+             the freshly built dependencies: the cluster then runs a stale engine. -->
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <configuration><forceCreation>true</forceCreation></configuration>
+      </plugin>
+      <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-shade-plugin</artifactId>
         <executions>
