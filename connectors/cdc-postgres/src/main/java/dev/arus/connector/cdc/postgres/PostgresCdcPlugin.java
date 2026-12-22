@@ -122,6 +122,13 @@ public final class PostgresCdcPlugin implements SourcePlugin {
                 checks.add(new ProbeResult.Check("tables", unreadable.isEmpty(), unreadable.isEmpty()
                         ? String.join(", ", tables) : "no SELECT privilege on " + unreadable + " (needed for the snapshot)"));
                 checks.add(publication(conn, c, tables, notOwned, superuser));
+                if (operations(c).contains("snapshot")) {
+                    List<String> unanalyzed = rowEstimates(c).entrySet().stream().filter(e -> e.getValue() < 0)
+                            .map(java.util.Map.Entry::getKey).toList();
+                    checks.add(unanalyzed.isEmpty() ? new ProbeResult.Check("row_estimates", true, "pg_class.reltuples known")
+                            : ProbeResult.Check.warn("row_estimates", unanalyzed + " never analyzed: the snapshot percentage "
+                                    + "cannot estimate their chunks until they are split; run ANALYZE first"));
+                }
             } catch (IllegalArgumentException e) {
                 checks.add(new ProbeResult.Check("tables", false, e.getMessage()));
             }
@@ -230,13 +237,36 @@ public final class PostgresCdcPlugin implements SourcePlugin {
         f.password(c.string("password", ""));
         f.slotName(slot);
         f.decodingPluginName("pgoutput");
-        f.splitSize(c.integer("chunk_size", 8096));
+        int chunkSize = c.integer("chunk_size", 8096);
+        f.splitSize(chunkSize);
         f.skipSnapshotBackfill(true);
         f.startupOptions(ops.contains("snapshot") ? StartupOptions.initial() : StartupOptions.latest());
         f.debeziumProperties(dbz);
         PostgresIncrementalSource<ArusRecord> source = new PostgresIncrementalSource<>(f, converter, new PostgresOffsetFactory(),
                 new ReplayingDialect(f.create(0)));
-        return MeteredSource.wrap(source, converter);
+        SnapshotTracker tracker = ops.contains("snapshot") ? new SnapshotTracker(tables, rowEstimates(c), chunkSize) : null;
+        return MeteredSource.wrap(source, converter, tracker);
+    }
+
+    /**
+     * {@code pg_class.reltuples} per table: the planner's row estimate, kept by ANALYZE and autovacuum. -1 for a
+     * table never analyzed, and for all tables when the catalog cannot be read; the snapshot percentage then counts
+     * only the chunks split so far ({@link SnapshotProgress}).
+     */
+    static java.util.Map<String, Long> rowEstimates(Config c) {
+        java.util.Map<String, Long> m = new java.util.LinkedHashMap<>();
+        try (Connection conn = PgCatalog.connect(c);
+             PreparedStatement ps = conn.prepareStatement("SELECT reltuples::bigint FROM pg_class WHERE oid = ?::regclass")) {
+            for (String t : c.strings("tables")) {
+                ps.setString(1, t);
+                try (ResultSet rs = ps.executeQuery()) {
+                    m.put(t, rs.next() ? rs.getLong(1) : -1L);
+                }
+            }
+        } catch (java.sql.SQLException e) {
+            for (String t : c.strings("tables")) m.putIfAbsent(t, -1L);
+        }
+        return m;
     }
 
     /**

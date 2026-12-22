@@ -276,6 +276,26 @@ Temuan:
    | `max_buffered_rows: 0`, interval 3 detik | 2,5 GB | sama | 10.800 baris/detik (185 detik) | puncak heap 2,49 GB, hampir habis |
 
    Spill membuat heap 512 MB cukup dengan biaya sekitar 20% throughput. Throughput mutlaknya rendah (5–7 MB/detik). Penyebabnya belum diukur. Dugaan: sumber dan target berbagi satu PostgreSQL, upsert 50 kolom, dan commit yang menahan task selama transaksinya berjalan. Dengan laju ini, 500 GB (sekitar 500 juta baris 1 KB) butuh belasan jam. Slot menahan WAL sampai 4,3 GB selama run 2 juta baris, karena WAL tulisan target ikut terhitung (satu cluster).
+13. **Progres snapshot tidak terlihat.** Sebelumnya hanya ada jumlah baris yang ditulis sink, tanpa total, sehingga snapshot yang berjalan berjam-jam tidak bisa dibaca persennya.
+   - Kini enumerator `arus.cdc-postgres` dibungkus (`MeteredSource.Tracked`). Semua panggilan diteruskan tanpa diubah. State enumerator dari checkpoint yang sudah selesai dan dari restore diteruskan ke `SnapshotTracker`.
+   - Progres adalah chunk selesai dibagi chunk tabel (§5.6 "Progres snapshot"). Untuk tabel yang belum selesai dibagi, totalnya ditaksir dari `reltuples`.
+   - Metriknya `arus_snapshot_*` di JobManager. CLI membacanya lewat REST API Flink, `jm-operator-metrics`, baik untuk MiniCluster lokal (REST di loopback, port bebas) maupun cluster (`arus status`).
+   - Event `arus.snapshot.progress` dan `arus.snapshot.completed` ditulis ke stdout, dan dengan `--events FILE` sebagai baris JSON dalam amplop §11.2. Event monitor slot kini lewat jalur yang sama.
+   - Ditemukan saat uji: reporter Flink mengganti titik di nama tabel menjadi `_`, jadi CLI memetakan nama balik memakai daftar tabel pipeline.
+   - Ditemukan saat uji: field `transient` dengan nilai awal -1 menjadi 0 setelah deserialisasi di JobManager, sehingga ETA dihitung sejak epoch. Unit test sekarang mengujinya lewat serialisasi.
+   - `LoadE2ETest` memeriksa bahwa:
+     - persen tidak pernah mundur, juga melewati kill -9 dan restore;
+     - ada ETA;
+     - `completed` datang sekali dengan semua chunk selesai;
+     - gauge Prometheus menunjukkan 100.
+   - Run 2 juta baris (100 chunk, interval checkpoint 10 detik, kill -9 pada 43%, sekitar 4,5 menit):
+     - event muncul setiap ±5% dan tidak pernah mundur;
+     - sebelum kill, pada 8% ETA-nya 140 detik, dan sisa waktu yang sebenarnya sekitar 135 detik ditambah jeda kill dan restore;
+     - sesudah restore, ETA belum diketahui pada bacaan pertama, lalu terlalu besar sekali (463 detik) karena run baru mulai lambat, lalu menyatu: pada 65% ETA-nya 91 detik, sebenarnya 72 detik.
+   - `DeployE2ETest` memeriksa `arus status` di cluster, termasuk job yang di-restore dari savepoint setelah snapshot selesai (100%, jumlah chunk tidak lagi diketahui).
+14. **`CREATE TABLE IF NOT EXISTS` tidak aman terhadap start bersamaan.** Dua pipeline dengan target yang sama dan mulai bersamaan saling bertabrakan saat membuat `arus_spill`. Yang kalah gagal start dengan `duplicate key value violates unique constraint "pg_type_typname_nsp_index"`. Ini terlihat di `OperationsE2ETest.schemaChangesAtTheSource`. `arus_commits` (`write_mode: ordered`) punya celah yang sama.
+   - Reproduksi: 8 koneksi membuat tabel yang sama serentak, 20 putaran. Hasilnya 140 dari 160 gagal.
+   - Kini kedua tabel dibuat lewat `createIfAbsent`. Bila terjadi bentrokan (SQLSTATE `23505`/`42P07`, MySQL 1050), perintahnya diulang sekali. Hasil reproduksi yang sama: 0 dari 160 gagal.
 
 ## Struktur repo
 

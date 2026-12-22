@@ -236,6 +236,24 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                 : "missing, and the user may not create it");
     }
 
+    /**
+     * {@code CREATE TABLE IF NOT EXISTS} that holds when pipelines start at the same time against one target:
+     * PostgreSQL's check is not safe against a concurrent create, which then fails with a unique violation on its
+     * catalog (or duplicate_table; MySQL 1050). The table exists by then; the statement is run once more to be sure.
+     */
+    static void createIfAbsent(Connection conn, String create) throws SQLException {
+        try (var st = conn.createStatement()) {
+            st.execute(create);
+        } catch (SQLException e) {
+            boolean race = "23505".equals(e.getSQLState()) || "42P07".equals(e.getSQLState()) || e.getErrorCode() == 1050;
+            if (!race) throw e;
+            if (!conn.getAutoCommit()) conn.rollback();
+            try (var st = conn.createStatement()) {
+                st.execute(create);
+            }
+        }
+    }
+
     static String target(Config c, String source) { return c.stringMap("table_mapping").getOrDefault(source, source); }
 
     @Override
@@ -356,13 +374,9 @@ public final class JdbcSinkPlugin implements SinkPlugin {
             }
             if (ordered(c)) {
                 marks = CommitMarks.of(d, commitTable(c));
-                try (var st = conn.createStatement()) {
-                    st.execute(marks.create());
-                }
+                createIfAbsent(conn, marks.create());
             }
-            if (spill != null) try (var st = conn.createStatement()) {
-                st.execute(spill.create());
-            }
+            if (spill != null) createIfAbsent(conn, spill.create());
         } catch (SQLException e) {
             throw new IllegalStateException("cannot read the target catalog: " + e.getMessage(), e);
         }

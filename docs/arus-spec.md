@@ -254,6 +254,18 @@ source:
 - Ambang `warn`/`critical` per source (contoh di atas) menerbitkan event `arus.source.slot_lagging` dan tampil di UI pipeline. Pengawasan ini dideklarasikan plugin sebagai monitor `slot_lag` (§5.7).
 - Dokumentasi pemasangan menyarankan `max_slot_wal_keep_size` di database sebagai pengaman terakhir. Bila batas itu terlewati, slot dinyatakan hilang (`wal_status = lost`): pipeline WAJIB berhenti dengan status `SOURCE_LOST` dan memerlukan snapshot ulang. Pipeline tidak boleh melanjutkan diam-diam dengan celah data.
 
+**Progres snapshot.** Snapshot tabel besar bisa berjalan berjam-jam, jadi pemakai perlu tahu seberapa jauh snapshot itu dan kapan selesai.
+- Progres dihitung per chunk: chunk yang sudah selesai dibaca dibagi jumlah chunk tabel. Angka itu diambil dari state enumerator pada checkpoint yang **sudah selesai**. Karena itu:
+  - progres tidak mundur setelah restore;
+  - baris dari chunk yang dihitung selesai sudah di-commit di tujuan.
+- Jumlah chunk baru pasti sesudah tabel selesai dibagi. Flink CDC membagi tabel dengan key numerik yang merata sekaligus, dan tabel lain satu chunk demi satu chunk selama snapshot berjalan. Sampai tabel selesai dibagi, totalnya ditaksir dari `pg_class.reltuples` dibagi `chunk_size`, dan selalu paling sedikit satu di atas chunk yang sudah diketahui. Tabel yang belum pernah di-`ANALYZE` tidak punya taksiran; `probe` memperingatkannya (`row_estimates`).
+- 100% hanya setelah enumerator menyatakan snapshot selesai, yaitu satu checkpoint sesudah chunk terakhir dibaca.
+- Sisa waktu (ETA) adalah chunk yang tersisa dibagi laju chunk selesai pada run ini. Nilainya belum diketahui sampai checkpoint kedua run itu.
+- Metrik enumerator di JobManager, total dan per tabel (label `table`): `arus_snapshot_percent`, `arus_snapshot_chunks_finished`, `arus_snapshot_chunks_total`, `arus_snapshot_eta_seconds` (-1 bila belum diketahui), `arus_snapshot_done`. Reporter Flink mengganti titik, spasi, koma, dan titik dua di nama tabel menjadi `_` (mis. `table="public_orders"`), seperti pada `job_name`. Event memakai nama tabel aslinya.
+- Control plane membaca metrik itu lewat REST API Flink. Ia menerbitkan `arus.snapshot.progress` pada bacaan pertama dan setiap kali persen melewati kelipatan langkahnya (bawaan 10%), lalu `arus.snapshot.completed` sekali di akhir. Untuk sekarang, CLI mengambil peran control plane:
+  - `arus run --events FILE --progress-interval S --progress-step P` menulis event sebagai baris JSON ke `FILE`, dengan amplop §11.2;
+  - `arus status` menampilkan progres job yang berjalan di cluster.
+
 
 ### 5.7 Plugin connector
 Semua source dan sink, termasuk yang bawaan (`kafka`, `cdc`, `file`, `jdbc`, …), adalah **plugin connector** dengan kontrak yang sama. Connector bawaan hanya plugin yang ikut dikirim bersama engine. Bagian ini mengatur source dan sink; plugin node transform memakai mekanisme yang sama dan diatur kemudian (Lampiran D.11).
@@ -1004,6 +1016,8 @@ Aturan:
 | `arus.signal.evaluated` | (opsional, via sink) Evaluation Result |
 | `arus.plugin.installed` | plugin versi baru dipasang |
 | `arus.source.<monitor>` | monitor connector melewati ambang (mis. `arus.source.slot_lagging`, §5.6) |
+| `arus.snapshot.progress` | persen snapshot melewati kelipatan langkahnya; `data`: `percent`, `chunks_finished`, `chunks_total`, `eta_seconds`, `tables` (§5.6) |
+| `arus.snapshot.completed` | snapshot selesai dan barisnya sudah di-commit (§5.6) |
 
 Amplop event: `id, type, source, time, subject, contract_version, data`.
 

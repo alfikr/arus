@@ -31,7 +31,8 @@ import org.junit.jupiter.api.Test;
  * buffer ({@code max_buffered_rows}): changes during the snapshot, kill -9 once batches were spilled, restore, and at
  * the end the target equals the source (row count and a checksum over every column). It also measures: rows per
  * second, peak heap and resident memory of the pipeline process, checkpoint size, WAL held by the slot, and changes
- * spilled.
+ * spilled. It also follows the snapshot progress events ({@code --events}): the percentage only rises, also across the
+ * restore, a remaining time is estimated, and {@code arus.snapshot.completed} comes once, with every chunk finished.
  *
  * Small by default, so it runs with the other end-to-end tests. As a load test:
  * {@code -Dload.rows=5000000 -Dload.heap=512m -Dload.maxBuffered=20000 -Dload.parallelism=2 -Dload.interval=10s}.
@@ -46,6 +47,8 @@ class LoadE2ETest {
     static final String INTERVAL = System.getProperty("load.interval", "5s");
     static final boolean KILL = !"false".equals(System.getProperty("load.kill"));
     static final int METRICS = 19261;
+    /** About 20 chunks for the default size, so the progress moves in steps; 20000 rows a chunk at most. */
+    static final int CHUNK = Math.max(1_000, Math.min(20_000, ROWS / 20));
     static Path work;
 
     /** 49 columns besides the key: text, varchar, integer, bigint, numeric, timestamptz, date, boolean. */
@@ -143,7 +146,7 @@ class LoadE2ETest {
                   tables: [public.wide]
                   snapshot: { mode: initial }
                   slot: { name: arus_ld_wide }
-                  chunk_size: 20000
+                  chunk_size: %d
                 sink:
                   id: sink
                   type: jdbc
@@ -153,7 +156,7 @@ class LoadE2ETest {
                   password: ${env:E2E_DB_PASSWORD}
                   batch_size: 1000
                   max_buffered_rows: %d
-                """.formatted(PARALLELISM, INTERVAL, MAX_BUFFERED));
+                """.formatted(PARALLELISM, INTERVAL, CHUNK, MAX_BUFFERED));
         return f;
     }
 
@@ -225,11 +228,13 @@ class LoadE2ETest {
 
     @Test
     void loadsAWideTableWithABoundedBuffer() throws Exception {
-        Path f = pipeline(), log = work.resolve("load.log"), chk = work.resolve("chk");
+        Path f = pipeline(), log = work.resolve("load.log"), chk = work.resolve("chk"), events = work.resolve("events.jsonl");
+        String[] watch = {"--events", events.toString(), "--progress-interval", "1", "--progress-step", "5"};
         String expected = checksum("ld_src");
         Peak peak = new Peak();
         long t0 = System.nanoTime();
-        Process p = arusWithHeap(log, HEAP, "run", f.toString(), "--checkpoints", chk.toString(), "--metrics-port", Integer.toString(METRICS));
+        Process p = arusWithHeap(log, HEAP, concat(new String[] {"run", f.toString(), "--checkpoints", chk.toString(),
+                "--metrics-port", Integer.toString(METRICS)}, watch));
         boolean changed = false, killed = !KILL;
         long changedAt = 0, deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(Math.max(5, ROWS / 20_000));
         long expectedRows = ROWS;
@@ -253,8 +258,8 @@ class LoadE2ETest {
                     p.destroyForcibly().waitFor();
                     System.out.printf("load: killed -9 at %,d target rows, %,.0f changes spilled so far%n", copied, peak.spilled);
                     Thread.sleep(2_000);
-                    p = arusWithHeap(log, HEAP, "run", f.toString(), "--checkpoints", chk.toString(), "--restore", "latest",
-                            "--metrics-port", Integer.toString(METRICS));
+                    p = arusWithHeap(log, HEAP, concat(new String[] {"run", f.toString(), "--checkpoints", chk.toString(),
+                            "--restore", "latest", "--metrics-port", Integer.toString(METRICS)}, watch));
                     killed = true;
                 }
                 if (changed && killed && copied == expectedRows && checksum("ld_dst").equals(expected)) break;
@@ -271,10 +276,65 @@ class LoadE2ETest {
                     + "%,.0f changes spilled (last process), %s spilled rows left (orphans of the killed run); changes at %,d rows%n",
                     mb(peak.heapKb * 1024), mb(peak.rssKb * 1024), mb(peak.checkpointBytes), mb(peak.slotWalBytes), peak.spilled,
                     orphans, changedAt);
+            assertSnapshotProgress(events, log);
         } finally {
             p.destroy();
             p.waitFor(30, TimeUnit.SECONDS);
         }
+    }
+
+    static String[] concat(String[] a, String[] b) {
+        String[] r = java.util.Arrays.copyOf(a, a.length + b.length);
+        System.arraycopy(b, 0, r, a.length, b.length);
+        return r;
+    }
+
+    /**
+     * The events of both processes: progress that only rises (a restore continues from the checkpoint the last
+     * reported progress came from, or a later one), an estimated remaining time, one completion with all chunks.
+     * The completion comes one checkpoint after the last chunk, so it may follow the equal target by a few seconds.
+     */
+    static void assertSnapshotProgress(Path events, Path log) throws Exception {
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+        List<com.fasterxml.jackson.databind.JsonNode> all;
+        while (true) {
+            all = new ArrayList<>();
+            for (String l : Files.exists(events) ? Files.readAllLines(events) : List.<String>of()) all.add(json.readTree(l));
+            if (all.stream().anyMatch(e -> e.path("type").asText().equals("arus.snapshot.completed"))) break;
+            assertTrue(System.nanoTime() < until, "no arus.snapshot.completed: " + all + "\n" + tail(log));
+            Thread.sleep(1_000);
+        }
+        List<Double> percents = new ArrayList<>();
+        boolean eta = false;
+        int completed = 0;
+        for (var e : all) {
+            String type = e.path("type").asText();
+            if (!type.startsWith("arus.snapshot.")) continue;
+            var d = e.path("data");
+            percents.add(d.path("percent").asDouble());
+            eta |= d.path("eta_seconds").asLong() > 0;
+            if (type.equals("arus.snapshot.completed")) {
+                completed++;
+                assertEquals(100.0, d.path("percent").asDouble());
+                assertTrue(d.path("chunks_total").asLong() > 0, e.toString());
+                assertEquals(d.path("chunks_total").asLong(), d.path("chunks_finished").asLong(), e.toString());
+                assertEquals(100.0, d.path("tables").path("public.wide").asDouble(), e.toString());
+            }
+            assertEquals("load@1", e.path("subject").asText());
+        }
+        System.out.println("load: snapshot progress events " + percents + (eta ? ", with ETA" : ""));
+        assertEquals(1, completed, "one completion: " + percents);
+        for (int i = 1; i < percents.size(); i++)
+            assertTrue(percents.get(i) >= percents.get(i - 1), "progress went back: " + percents);
+        // the default size is read in a few checkpoints, so the steps between are few
+        assertTrue(percents.stream().anyMatch(x -> x > 0 && x < 100), "progress in steps: " + percents);
+        assertTrue(eta, "a remaining time was estimated: " + all);
+        var scraped = scrape(METRICS);
+        String series = scraped.keySet().stream().filter(k -> k.contains("arus_snapshot")).toList().toString();
+        // Flink's reporters turn the dot of the table name into _, as in job_name
+        assertEquals(100.0, metric(scraped, "arus_snapshot_percent", "table=\"public_wide\""), series);
+        assertEquals(1.0, metric(scraped, "arus_snapshot_done", ""), series);
     }
 
     static String tail(Path log) throws IOException {

@@ -11,26 +11,36 @@ import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.api.java.typeutils.ResultTypeQueryable;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import java.util.List;
+import java.util.TreeMap;
+import org.apache.flink.api.connector.source.SourceEvent;
 
 /**
  * The Flink CDC source, unchanged, plus one thing it lacks: Flink CDC's deserializer has no {@code open}, so it never
  * sees a metric group. This wrapper hands the reader's group to {@link RecordConverter} before the reader starts.
  * The wrapper and the source are serialized together, so on the task both refer to the same converter. Splits,
  * enumerator state and their serializers are the source's own, so checkpoints are the same as without the wrapper.
+ *
+ * With a {@link SnapshotTracker}, the enumerator is wrapped too: it hands the tracker the state of each checkpoint
+ * once that checkpoint completes, and the restored state. Every call is passed on unchanged.
  */
 final class MeteredSource<S extends SourceSplit, E> implements Source<ArusRecord, S, E>, ResultTypeQueryable<ArusRecord> {
     private static final long serialVersionUID = 1L;
 
     private final Source<ArusRecord, S, E> source;
     private final RecordConverter converter;
+    private final SnapshotTracker tracker;
 
-    private MeteredSource(Source<ArusRecord, S, E> source, RecordConverter converter) {
+    private MeteredSource(Source<ArusRecord, S, E> source, RecordConverter converter, SnapshotTracker tracker) {
         this.source = source;
         this.converter = converter;
+        this.tracker = tracker;
     }
 
-    static <S extends SourceSplit, E> MeteredSource<S, E> wrap(Source<ArusRecord, S, E> source, RecordConverter converter) {
-        return new MeteredSource<>(source, converter);
+    /** @param tracker null without a snapshot */
+    static <S extends SourceSplit, E> MeteredSource<S, E> wrap(Source<ArusRecord, S, E> source, RecordConverter converter,
+                                                               SnapshotTracker tracker) {
+        return new MeteredSource<>(source, converter, tracker);
     }
 
     @Override public Boundedness getBoundedness() { return source.getBoundedness(); }
@@ -43,12 +53,80 @@ final class MeteredSource<S extends SourceSplit, E> implements Source<ArusRecord
 
     @Override
     public SplitEnumerator<S, E> createEnumerator(SplitEnumeratorContext<S> context) throws Exception {
-        return source.createEnumerator(context);
+        return tracked(source.createEnumerator(context), context, null);
     }
 
     @Override
     public SplitEnumerator<S, E> restoreEnumerator(SplitEnumeratorContext<S> context, E checkpoint) throws Exception {
-        return source.restoreEnumerator(context, checkpoint);
+        return tracked(source.restoreEnumerator(context, checkpoint), context, checkpoint);
+    }
+
+    private SplitEnumerator<S, E> tracked(SplitEnumerator<S, E> e, SplitEnumeratorContext<S> context, E restored) {
+        if (tracker == null) return e;
+        tracker.bind(context.metricGroup());
+        if (restored != null) update(tracker, restored);
+        return new Tracked<>(e, tracker);
+    }
+
+    /** Progress is for watching: it must not fail the source. */
+    static void update(SnapshotTracker tracker, Object state) {
+        try {
+            tracker.update(state);
+        } catch (RuntimeException ex) {
+            org.slf4j.LoggerFactory.getLogger(MeteredSource.class).warn("snapshot progress: {}", ex.toString());
+        }
+    }
+
+    /** Passes everything on; keeps the state of each checkpoint until it completes, for the tracker. */
+    static final class Tracked<S extends SourceSplit, E> implements SplitEnumerator<S, E> {
+        private final SplitEnumerator<S, E> e;
+        private final SnapshotTracker tracker;
+        private final TreeMap<Long, E> pending = new TreeMap<>();
+
+        Tracked(SplitEnumerator<S, E> e, SnapshotTracker tracker) {
+            this.e = e;
+            this.tracker = tracker;
+        }
+
+        @Override public void start() { e.start(); }
+
+        @Override public void handleSplitRequest(int subtask, String host) { e.handleSplitRequest(subtask, host); }
+
+        @Override public void addSplitsBack(List<S> splits, int subtask) { e.addSplitsBack(splits, subtask); }
+
+        @Override public void addReader(int subtask) { e.addReader(subtask); }
+
+        @Override public void handleSourceEvent(int subtask, SourceEvent event) { e.handleSourceEvent(subtask, event); }
+
+        @Override
+        public E snapshotState(long checkpointId) throws Exception {
+            E state = e.snapshotState(checkpointId);
+            synchronized (pending) {
+                pending.put(checkpointId, state);
+            }
+            return state;
+        }
+
+        @Override
+        public void notifyCheckpointComplete(long checkpointId) throws Exception {
+            e.notifyCheckpointComplete(checkpointId);
+            E state;
+            synchronized (pending) {
+                state = pending.get(checkpointId);
+                pending.headMap(checkpointId, true).clear();   // an older checkpoint is subsumed by this one
+            }
+            if (state != null) update(tracker, state);
+        }
+
+        @Override
+        public void notifyCheckpointAborted(long checkpointId) throws Exception {
+            e.notifyCheckpointAborted(checkpointId);
+            synchronized (pending) {
+                pending.remove(checkpointId);
+            }
+        }
+
+        @Override public void close() throws java.io.IOException { e.close(); }
     }
 
     @Override public SimpleVersionedSerializer<S> getSplitSerializer() { return source.getSplitSerializer(); }

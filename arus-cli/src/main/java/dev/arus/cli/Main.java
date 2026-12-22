@@ -25,7 +25,8 @@ import org.apache.flink.util.SerializedThrowable;
  * arus probe &lt;pipeline.yaml&gt; [--catalog FILE]       connection and prerequisites of source and sink (spec §5.7)
  * arus monitor &lt;pipeline.yaml&gt; [--catalog FILE]     one round of the source's monitors, e.g. slot lag (spec §5.6)
  * arus run &lt;pipeline.yaml&gt; [--catalog FILE] [--checkpoints DIR] [--restore PATH|latest] [--parallelism N]
- *          [--metrics-port N] [--monitor-interval SECONDS]
+ *          [--metrics-port N] [--monitor-interval SECONDS] [--events FILE] [--progress-interval SECONDS]
+ *          [--progress-step PERCENT]
  * arus deploy &lt;pipeline.yaml&gt; --flink URL --checkpoints URI ...   on a Flink cluster, see {@link Cluster}
  * arus stop &lt;pipeline.yaml&gt; --flink URL
  * arus status --flink URL
@@ -40,7 +41,10 @@ import org.apache.flink.util.SerializedThrowable;
  * {@code run} also stands in for the control plane (M4) where the spec puts work outside the job: it runs the
  * source's monitors every {@code --monitor-interval} seconds and stops the pipeline with SOURCE_LOST when a monitor
  * says the source cannot continue; and under {@code schema_change: evolve} it adds new columns to the target and
- * continues from the last checkpoint with the recompiled pipeline.
+ * continues from the last checkpoint with the recompiled pipeline. While a snapshot is read it reports its progress
+ * every {@code --progress-interval} seconds (default 10) as event {@code arus.snapshot.progress}, at each
+ * {@code --progress-step} percent (default 10), and {@code arus.snapshot.completed} at the end ({@link SnapshotWatch}).
+ * Events go to stdout and, with {@code --events FILE}, as JSON lines to that file ({@link Events}).
  * {@code --catalog} names the schema catalog with the protection marks of the source tables (table → column →
  * mode); the control plane owns it from M4.
  * {@code run} executes on a local Flink MiniCluster in this JVM. Checkpoints are retained when the process
@@ -90,7 +94,8 @@ public final class Main {
                 + "       arus probe <pipeline.yaml> [--catalog FILE]\n"
                 + "       arus monitor <pipeline.yaml> [--catalog FILE]\n"
                 + "       arus run <pipeline.yaml> [--catalog FILE] [--checkpoints DIR] [--restore PATH|latest] [--parallelism N]\n"
-                + "                [--metrics-port N] [--monitor-interval SECONDS]\n"
+                + "                [--metrics-port N] [--monitor-interval SECONDS] [--events FILE]\n"
+                + "                [--progress-interval SECONDS] [--progress-step PERCENT]\n"
                 + "       arus deploy <pipeline.yaml> --flink URL --checkpoints URI [--savepoints URI] [--restore PATH]\n"
                 + "                [--allow-non-restored-state] [--parallelism N] [--catalog FILE]\n"
                 + "       arus stop <pipeline.yaml> --flink URL [--savepoints URI]\n"
@@ -228,6 +233,18 @@ public final class Main {
         }
         long monitorEvery = Long.parseLong(opt(args, "--monitor-interval", "30")) * 1000L;
         String metricsPort = opt(args, "--metrics-port", null);
+        long progressEvery = Long.parseLong(opt(args, "--progress-interval", "10")) * 1000L;
+        double progressStep = Double.parseDouble(opt(args, "--progress-step", "10"));
+        if (progressEvery <= 0 || !(progressStep > 0 && progressStep <= 100))
+            throw new IllegalArgumentException("--progress-interval must be positive and --progress-step in (0, 100]");
+        String eventsFile = opt(args, "--events", null);
+        try (Events events = new Events(def.ref(), eventsFile == null ? null : Path.of(eventsFile))) {
+            return run(def, args, c, checkpoints, restore, monitorEvery, metricsPort, progressEvery, progressStep, events);
+        }
+    }
+
+    static int run(PipelineDef def, String[] args, Compiler.Compilation c, Path checkpoints, String restore, long monitorEvery,
+                   String metricsPort, long progressEvery, double progressStep, Events events) throws Exception {
 
         Path tmp = RunTmp.create();
         while (true) {
@@ -243,6 +260,11 @@ public final class Main {
                 conf.setString("metrics.reporter.prom.port", metricsPort);
             }
             if (restore != null) conf.setString("execution.state-recovery.path", restore);
+            // the local cluster's REST API, on loopback only, for the snapshot progress (SnapshotWatch)
+            int restPort = freePort();
+            conf.setString("rest.bind-address", "127.0.0.1");
+            conf.setString("rest.address", "127.0.0.1");
+            conf.setString("rest.bind-port", String.valueOf(restPort));
             // the pipeline's plugins are the job's user JARs, loaded child-first in one classloader per job
             conf.set(org.apache.flink.configuration.PipelineOptions.JARS,
                     loaded.jars().stream().map(p -> Plugins.url(p).toString()).toList());
@@ -255,8 +277,11 @@ public final class Main {
                     + "; checkpoints in " + checkpoints + (metricsPort != null ? "; metrics on port " + metricsPort : ""));
             Thread hook = new Thread(job::cancel);
             Runtime.getRuntime().addShutdownHook(hook);
-            SourceWatch watch = new SourceWatch(c.monitors(), monitorEvery, job);
+            SourceWatch watch = new SourceWatch(c.monitors(), monitorEvery, job, events);
             watch.start();
+            SnapshotWatch snapshot = new SnapshotWatch("http://127.0.0.1:" + restPort, job.getJobID().toString(),
+                    c.schema().tables().stream().map(t -> t.name()).toList(), progressEvery, progressStep, events);
+            snapshot.start();
             PipelineStop stop;
             try {
                 job.getJobExecutionResult().get();
@@ -270,6 +295,7 @@ public final class Main {
                 if (stop == null) throw e;
             } finally {
                 watch.close();
+                snapshot.close();
                 Runtime.getRuntime().removeShutdownHook(hook);
             }
             System.err.println("arus: pipeline stopped: " + stop.getMessage());
@@ -354,16 +380,18 @@ public final class Main {
         private final List<Monitor> monitors;
         private final long every;
         private final JobClient job;
+        private final Events events;
         private final java.util.Map<String, Monitor.Level> last = new java.util.HashMap<>();
         volatile String lost;
         private volatile boolean stopped;
 
-        SourceWatch(List<Monitor> monitors, long every, JobClient job) {
+        SourceWatch(List<Monitor> monitors, long every, JobClient job, Events events) {
             super("arus-source-watch");
             setDaemon(true);
             this.monitors = monitors;
             this.every = every;
             this.job = job;
+            this.events = events;
         }
 
         @Override
@@ -373,8 +401,13 @@ public final class Main {
                     try {
                         Monitor.Result r = m.check();
                         Monitor.Level before = last.put(m.name(), r.level());
-                        if (r.level() != before && (before != null || r.level() != Monitor.Level.OK))
-                            System.out.println("arus: event " + m.event() + " " + r.level() + " " + r.detail() + " " + r.metrics());
+                        if (r.level() != before && (before != null || r.level() != Monitor.Level.OK)) {
+                            java.util.Map<String, Object> data = new java.util.LinkedHashMap<>();
+                            data.put("level", r.level().name());
+                            data.put("detail", r.detail());
+                            data.putAll(r.metrics());
+                            events.emit(m.event(), r.level() + " " + r.detail(), data);
+                        }
                         if (r.level() == Monitor.Level.LOST) {
                             lost = r.detail();
                             job.cancel();
@@ -402,6 +435,12 @@ public final class Main {
                 } catch (Exception ignored) {
                 }
             }
+        }
+    }
+
+    static int freePort() throws IOException {
+        try (java.net.ServerSocket s = new java.net.ServerSocket(0, 0, java.net.InetAddress.getLoopbackAddress())) {
+            return s.getLocalPort();
         }
     }
 

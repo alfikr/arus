@@ -153,6 +153,8 @@ class DeployE2ETest {
 
         out = cli("status.log", "status", "--flink", FLINK);
         assertTrue(Pattern.compile("deploy@1\\s+\\w+\\s+RUNNING").matcher(out).find(), out);
+        // snapshot progress from the JobManager through the REST API; done, or one checkpoint short of it
+        assertTrue(Pattern.compile("\n  snapshot (100\\.0|99\\.9)% \\(\\d+/\\d+ chunks").matcher(out).find(), out);
 
         // version 2 replaces version 1 from a savepoint while changes keep coming
         Thread load = new Thread(() -> {
@@ -179,6 +181,8 @@ class DeployE2ETest {
         out = cli("status2.log", "status", "--flink", FLINK);
         assertTrue(Pattern.compile("deploy@2\\s+\\w+\\s+RUNNING").matcher(out).find(), out);
         assertTrue(Pattern.compile("deploy@1\\s+\\w+\\s+FINISHED").matcher(out).find(), out);
+        // restored from a savepoint taken after the snapshot: done from the start
+        assertTrue(out.contains("\n  snapshot 100.0%"), out);
 
         out = cli("stop.log", "stop", work.resolve("v2.yaml").toString(), "--flink", FLINK);
         assertTrue(out.startsWith("0\n") && out.contains("deploy@2"), out);
