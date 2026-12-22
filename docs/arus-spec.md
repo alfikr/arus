@@ -514,6 +514,10 @@ source:
       phone:       { mode: token }         # tidak pernah didekripsi
       password:    { mode: drop }
       complaint:   { mode: redact, patterns: [nik, card, email, phone] }   # teks bebas
+      full_name:   { mode: scramble }                    # nilai palsu, tipe dan bentuk tetap
+      mobile:      { mode: scramble, keep_first: 4 }
+      birth_date:  { mode: scramble, shift_days: 90 }
+      profile:     { mode: scramble, keys: [nik, email] }  # jsonb: hanya nilai di bawah key ini
     derive:                                # dihitung dari plaintext sebelum enkripsi
       card_bin: "SUBSTRING(card_number FROM 1 FOR 6)"
 sink:
@@ -529,6 +533,7 @@ sink:
 | `deterministic` | AES-SIV: nilai sama menghasilkan ciphertext sama, dan bisa didekripsi | seperti `randomized`, ditambah cek kesamaan, `subject_key`, key `context_dispatch`, dedup, join |
 | `token` | HMAC-SHA256: nilai sama menghasilkan token sama, ukuran tetap 37 B, **tidak bisa didekripsi** | seperti `deterministic`, kecuali `decrypt`; sink selalu menerima token |
 | `redact` | teks bebas dengan pola PII diganti penanda (`[NIK]`, `[CARD]`, `[EMAIL]`, `[PHONE]`) | seperti field biasa, termasuk dibaca model teks; lihat **Redaksi** di bawah |
+| `scramble` | nilai palsu dengan tipe dan bentuk yang sama (HMAC berkunci): nilai sama menghasilkan nilai palsu sama, **tidak bisa dikembalikan** | seperti field biasa; untuk data uji, salinan dev/staging, dan analitik yang tidak butuh nilai asli; lihat **Scramble** di bawah |
 | `drop` | field dibuang | tidak ada; field tidak pernah masuk pipeline |
 
 `deterministic` dan `token` membocorkan kesamaan nilai (dua record dengan NIK sama terlihat sama). Karena itu keduanya harus dipilih eksplisit per field. Pilih `token` bila field cukup dicocokkan dan tidak perlu dibaca kembali di sink mana pun.
@@ -541,13 +546,24 @@ AES-GCM dengan nonce acak 96 bit tidak dipakai untuk `randomized`: batasnya ±2�
 - **Redaksi bersifat upaya terbaik.** Pola tidak menangkap semua bentuk (NIK yang ditulis terpisah spasi, nomor yang dieja dengan kata). Field `redact` TIDAK BOLEH dianggap setara field terenkripsi: ia boleh masuk dataset dan signal store sebagai teks.
 - Control plane menjalankan audit sampel berkala atas nilai hasil redaksi dengan detektor yang lebih luas. Temuan dilaporkan ke pemilik katalog dan menjadi dasar menambah pola. Jumlah penggantian per pola dihitung di metrik `redact_matches_total{field, pattern}`.
 
+**Scramble.** Masking untuk salinan data yang tetap harus terlihat dan berperilaku seperti data asli, mis. database staging, data uji, atau demo. Tipe kolom tidak berubah, sehingga target memakai tipe kolom yang sama dengan sumber (bukan `bytea`).
+- Teks: setiap digit diganti digit, setiap huruf diganti huruf dengan kapitalisasi sama, dan spasi serta tanda baca tetap. Email tetap berbentuk email, nomor telepon tetap berbentuk nomor telepon, dan panjangnya (dalam karakter) tidak berubah, sehingga tetap muat di `varchar(n)`.
+- `INT`, `BIGINT`, `DECIMAL`: digit diganti; tanda, jumlah digit, dan skala tetap; digit pertama tetap bukan nol.
+- `DATE`, `TIMESTAMP`, `TIMESTAMP_LTZ`: digeser 1 sampai `shift_days` hari (bawaan 30) maju atau mundur; jam tetap.
+- `JSON` (mis. `jsonb`): struktur, nama key, boolean, dan null tetap. Setiap daun teks dan angka di-scramble seperti di atas, masing-masing sendiri, sehingga email yang sama ter-scramble sama di dokumen mana pun. Daun teks berbentuk tanggal ISO (`1990-05-15`, boleh diikuti jam) digeser seperti tanggal, supaya tetap tanggal yang sah. Dengan `keys: [..]`, hanya nilai di bawah key itu (di kedalaman mana pun, beserta seluruh isinya) yang di-scramble; sisanya tetap.
+- Tipe lain (`BOOLEAN`, `FLOAT`, `DOUBLE`, `BYTES`, `TIME`) ditolak compiler.
+- `keep_first` dan `keep_last` membiarkan sejumlah huruf/digit di awal atau akhir apa adanya, mis. BIN kartu atau empat digit terakhir. Tanda baca tidak dihitung, jadi `keep_last: 4` pada `4111-1111-1111-1234` menyisakan `1234`. Bila yang disisakan lebih dari setengah huruf/digit nilai itu, tidak ada yang disisakan, supaya nilai pendek tidak terbuka utuh.
+- Deterministik dan berkunci: HMAC-SHA256 dengan kunci `token` atas nama kolom dan nilainya. Nilai sama di kolom sama selalu menghasilkan nilai palsu sama, jadi update CDC, pengulangan, dan join antar-tabel atas kolom itu tetap cocok. Tanpa kunci, nilai palsu tidak memberi tahu apa pun tentang nilai asli. Rotasi kunci `token` mengubah semua nilai palsu, seperti token.
+- **Tidak satu-satu.** Dua nilai berbeda bisa menghasilkan nilai palsu yang sama, terutama nilai pendek. Karena itu kolom primary key tidak boleh di-`scramble` (compiler menolak; pakai `deterministic` atau `token`), dan constraint `UNIQUE` di target atas kolom ter-scramble bisa dilanggar.
+- Bentuk dan sebagian nilai (`keep_*`, tanggal ±`shift_days`) tetap terbuka. `scramble` lebih kuat dari `redact` tetapi lebih lemah dari mode enkripsi, dan tidak bisa di-`decrypt`.
+
 **Di mana enkripsi terjadi.** Runtime Arus membungkus output plugin source dan melindungi field di **operator yang sama**, sebelum record diserialisasi. Dengan begitu plaintext tidak pernah menyeberang jaringan antar-operator dan tidak pernah masuk state atau checkpoint.
 - Kode plugin source sendiri tetap melihat plaintext. Itu tidak bisa dihindari, dan karena itu hanya admin yang boleh memasang plugin (§5.7).
 - Schema port menandai field terlindungi beserta modenya, sehingga compiler dan editor tahu field itu bukan data yang bisa dibaca.
 
 **Siapa yang menandai.** Field sensitif ditandai di **katalog schema per sumber** (tabel atau topik) yang dikelola control plane, bukan per pipeline. Dengan begitu tidak ada pipeline baru yang lupa menandainya.
 - Setiap pipeline yang membaca sumber itu mewarisi tanda dan modenya.
-- `protect.fields` di pipeline hanya boleh **menambah** field atau **memperketat** mode (`redact` → mode enkripsi apa pun, `deterministic` → `token`, `deterministic` → `randomized`, mode apa pun → `drop`). Menghapus tanda atau melonggarkan mode di pipeline ditolak compiler.
+- `protect.fields` di pipeline hanya boleh **menambah** field atau **memperketat** mode (`redact` → `scramble` atau mode enkripsi apa pun, `scramble` → `token` atau `randomized`, `deterministic` → `token`, `deterministic` → `randomized`, mode apa pun → `drop`). `scramble` di atas `scramble` katalog hanya boleh menyisakan lebih sedikit (`keep_first`, `keep_last`), menggeser lebih jauh (`shift_days`), dan menambah `keys` (atau menghapus `keys` agar semua daun JSON di-scramble). Menghapus tanda atau melonggarkan mode di pipeline ditolak compiler.
 - Mengubah tanda di katalog membutuhkan peran khusus (§12) dan diaudit, seperti `decrypt`.
 - Kolom baru yang muncul dari perubahan schema sumber dan belum ditinjau di katalog ditandai `unreviewed`. Editor memperingatkan sampai kolom itu ditinjau.
 
