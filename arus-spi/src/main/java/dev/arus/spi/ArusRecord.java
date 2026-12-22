@@ -13,7 +13,13 @@ import java.util.Objects;
 public final class ArusRecord {
     /** CDC operation; {@code NONE} for sources that are not change logs. */
     public enum Op {
-        NONE('-'), READ('r'), CREATE('c'), UPDATE('u'), DELETE('d');
+        NONE('-'), READ('r'), CREATE('c'), UPDATE('u'), DELETE('d'),
+        /**
+         * Every row of the table was removed at the source. Values are all NULL and {@code recordId} is the table
+         * name: the record has no row, and a sink that cannot apply it in order with the table's other changes
+         * must not accept it.
+         */
+        TRUNCATE('t');
 
         public final char code;
 

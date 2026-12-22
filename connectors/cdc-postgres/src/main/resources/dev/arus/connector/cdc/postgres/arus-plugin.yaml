@@ -13,7 +13,7 @@ capabilities:
   parallelism: { max: 1 }
   record_id: field                            # table + primary key: an update is the same record (spec §5.6)
   event_time: { configurable: false }
-  operations: [snapshot, insert, update, delete]
+  operations: [snapshot, insert, update, delete, truncate]
   snapshot: { order: none, end_marker: false }  # end marker: M3 (spec §5.7, spike test-snapshot-end.sh)
   max_record_bytes: 1048576
   schema_change: detect                       # compares each event's schema with the port schema (spec §5.8)

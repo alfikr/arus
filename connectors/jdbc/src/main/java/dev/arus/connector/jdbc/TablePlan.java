@@ -5,7 +5,14 @@ import java.io.Serializable;
 
 /**
  * Statements for one source table, prepared on the client when the job is built, so the writer only binds
- * values. {@code columns[i]} is source field i; {@code key} are indexes into the source row.
+ * values. {@code columns[i]} is source field i; {@code key} are indexes into the source row. {@code truncateSql}
+ * removes every row as {@code on_delete} removes one (soft delete binds the time); null: truncates are not applied.
  */
 record TablePlan(String source, String target, String upsertSql, String deleteSql, String softDeleteSql,
-                 LogicalType[] types, int[] key) implements Serializable {}
+                 String truncateSql, LogicalType[] types, int[] key) implements Serializable {
+
+    TablePlan(String source, String target, String upsertSql, String deleteSql, String softDeleteSql, LogicalType[] types,
+              int[] key) {
+        this(source, target, upsertSql, deleteSql, softDeleteSql, null, types, key);
+    }
+}

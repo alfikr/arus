@@ -35,10 +35,14 @@ import org.apache.flink.metrics.MetricGroup;
  * committable that is committed again after a failure between commit and acknowledgement does no harm.
  */
 final class JdbcCommitter implements Committer<Changes> {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(JdbcCommitter.class);
     private final Map<String, Object> connection;
     private final Map<String, TablePlan> plans = new HashMap<>();
     private final int batchSize;
     private final RecordDecryptor decryptor;
+    /** {@code write_mode: ordered}; null under {@code upsert}. */
+    private final CommitMarks marks;
+    private final String sessionSetup;
     private final MetricGroup metrics;
     private final Counter upserts, deletes, transactions;
     /** Rows written per source operation: snapshot, insert, update, delete (spec §5.8 "Pemantauan"). */
@@ -46,11 +50,15 @@ final class JdbcCommitter implements Committer<Changes> {
     private final Map<String, Counter> rejected = new HashMap<>();
     /** Replication lag of the last transaction: commit time minus the source commit time of its oldest change. */
     private volatile long lagMs = -1;
+    private final Counter skipped;
     private Connection conn;
+    private long nextPurge;
 
     JdbcCommitter(Map<String, Object> connection, List<TablePlan> plans, int batchSize, RecordDecryptor decryptor,
-                  MetricGroup metrics) {
+                  CommitMarks marks, String sessionSetup, MetricGroup metrics) {
         this.connection = connection;
+        this.marks = marks;
+        this.sessionSetup = sessionSetup;
         this.decryptor = decryptor;
         for (TablePlan p : plans) this.plans.put(p.source(), p);
         this.batchSize = batchSize;
@@ -58,6 +66,7 @@ final class JdbcCommitter implements Committer<Changes> {
         this.upserts = metrics.counter("arus_sink_upserts_total");
         this.deletes = metrics.counter("arus_sink_deletes_total");
         this.transactions = metrics.counter("arus_sink_transactions_total");
+        this.skipped = metrics.counter("arus_sink_committables_skipped_total");
         for (ArusRecord.Op op : ArusRecord.Op.values())
             rows.put(op, metrics.addGroup("op", opName(op)).counter("arus_sink_rows_total"));
         metrics.gauge("arus_replication_lag_ms", (Gauge<Long>) () -> lagMs);
@@ -70,22 +79,39 @@ final class JdbcCommitter implements Committer<Changes> {
             case CREATE -> "insert";
             case UPDATE -> "update";
             case DELETE -> "delete";
+            case TRUNCATE -> "truncate";
         };
     }
 
     @Override
     public void commit(Collection<CommitRequest<Changes>> requests) throws IOException {
         for (CommitRequest<Changes> r : requests) {
-            apply(r.getCommittable().records());
+            apply(r.getCommittable());
         }
     }
 
-    private void apply(List<ArusRecord> records) throws IOException {
+    /**
+     * Under {@code upsert} one row has one change in a committable, so statements are batched per statement text in
+     * any order. Under {@code ordered} they run in the committable's order: consecutive changes with the same
+     * statement form a batch, and a batch runs before a change with another statement is added.
+     */
+    void apply(Changes changes) throws IOException {
+        List<ArusRecord> records = changes.records();
         if (records.isEmpty()) return;
+        boolean ordered = changes.id() != null;
+        // a committable of write_mode ordered restored by a sink now in upsert: applied in order, without the marks
+        boolean marked = ordered && marks != null;
         try {
             Connection c = connection();
             Map<String, PreparedStatement> stmts = new HashMap<>();
             try {
+                if (marked && applied(c, changes.id())) {
+                    c.rollback();
+                    skipped.inc();
+                    LOG.info("committable {} ({} changes) was applied before the restore; skipped", changes.id(), records.size());
+                    return;
+                }
+                PreparedStatement last = null;
                 int n = 0;
                 long oldestChange = Long.MAX_VALUE;
                 decryptor.open();
@@ -98,14 +124,28 @@ final class JdbcCommitter implements Committer<Changes> {
                     if (r.op() != ArusRecord.Op.DELETE || p.deleteSql() != null || p.softDeleteSql() != null) rows.get(r.op()).inc();
                     // snapshot rows carry the time they were read, not a commit time: no replication lag
                     if (!r.snapshot() && r.committedAt() != ArusRecord.NO_TIME) oldestChange = Math.min(oldestChange, r.committedAt());
+                    if (r.op() == ArusRecord.Op.TRUNCATE) {
+                        // every change before it in the committable runs first, then the truncate, then the rest
+                        if (p.truncateSql() == null) continue;
+                        for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+                        try (PreparedStatement ps = c.prepareStatement(p.truncateSql())) {
+                            if (p.softDeleteSql() != null) ps.setObject(1, OffsetDateTime.ofInstant(r.committedAt() == ArusRecord.NO_TIME
+                                    ? Instant.now() : Instant.ofEpochMilli(r.committedAt()), ZoneOffset.UTC));
+                            ps.executeUpdate();
+                        }
+                        last = null;
+                        continue;
+                    }
                     if (r.op() == ArusRecord.Op.DELETE) {
                         if (p.deleteSql() != null) {
                             PreparedStatement ps = stmts.computeIfAbsent(p.deleteSql(), s -> prepare(c, s));
+                            last = runBefore(ordered, last, ps);
                             bindKey(ps, p, r, 1);
                             ps.addBatch();
                             deletes.inc();
                         } else if (p.softDeleteSql() != null) {
                             PreparedStatement ps = stmts.computeIfAbsent(p.softDeleteSql(), s -> prepare(c, s));
+                            last = runBefore(ordered, last, ps);
                             Instant at = r.committedAt() == ArusRecord.NO_TIME ? Instant.now() : Instant.ofEpochMilli(r.committedAt());
                             ps.setObject(1, OffsetDateTime.ofInstant(at, ZoneOffset.UTC));
                             bindKey(ps, p, r, 2);
@@ -114,15 +154,20 @@ final class JdbcCommitter implements Committer<Changes> {
                         }
                     } else {
                         PreparedStatement ps = stmts.computeIfAbsent(p.upsertSql(), s -> prepare(c, s));
+                        last = runBefore(ordered, last, ps);
                         Object[] v = r.values();
                         for (int i = 0; i < v.length; i++) bind(ps, i + 1, p.types()[i], v[i]);
                         ps.addBatch();
                         upserts.inc();
                     }
-                    // one row has one change in a committable, so the order of statements across rows is free
-                    if (++n % batchSize == 0) for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+                    if (++n % batchSize == 0) {
+                        if (ordered) { if (last != null) last.executeBatch(); }
+                        else for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+                    }
                 }
-                for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+                if (ordered) { if (last != null) last.executeBatch(); }
+                else for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+                if (marked) mark(c, changes.id());
                 c.commit();
                 transactions.inc();
                 if (oldestChange != Long.MAX_VALUE) lagMs = Math.max(0, System.currentTimeMillis() - oldestChange);
@@ -138,6 +183,37 @@ final class JdbcCommitter implements Committer<Changes> {
             IOException io = new IOException("writing " + records.size() + " changes failed: " + SqlErrors.describe(e));
             io.setStackTrace(e.getStackTrace());
             throw io;
+        }
+    }
+
+    /** Under {@code ordered}: runs the pending batch of the previous statement when the next change uses another one. */
+    private static PreparedStatement runBefore(boolean ordered, PreparedStatement last, PreparedStatement next) throws SQLException {
+        if (ordered && last != null && last != next) last.executeBatch();
+        return next;
+    }
+
+    private boolean applied(Connection c, String id) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(marks.select())) {
+            ps.setString(1, id);
+            try (var rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    private void mark(Connection c, String id) throws SQLException {
+        long now = System.currentTimeMillis();
+        try (PreparedStatement ps = c.prepareStatement(marks.insert())) {
+            ps.setString(1, id);
+            ps.setLong(2, now);
+            ps.executeUpdate();
+        }
+        if (now >= nextPurge) {
+            try (PreparedStatement ps = c.prepareStatement(marks.purge())) {
+                ps.setLong(1, now - java.util.concurrent.TimeUnit.DAYS.toMillis(CommitMarks.RETENTION_DAYS));
+                ps.executeUpdate();
+            }
+            nextPurge = now + java.util.concurrent.TimeUnit.HOURS.toMillis(1);
         }
     }
 
@@ -198,6 +274,9 @@ final class JdbcCommitter implements Committer<Changes> {
             conn = Dialect.connect(secrets.resolve("sink.url", (String) connection.get("url")),
                     secrets.resolve("sink.username", (String) connection.get("username")),
                     secrets.resolve("sink.password", (String) connection.get("password")));
+            if (sessionSetup != null) try (var st = conn.createStatement()) {
+                st.execute(sessionSetup);
+            }
             conn.setAutoCommit(false);
         }
         return conn;

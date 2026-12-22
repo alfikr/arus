@@ -34,8 +34,29 @@ import org.apache.flink.api.connector.sink2.Sink;
  *   on_delete: delete                                # delete | soft_delete | ignore
  *   soft_delete_column: deleted_at                   # required for soft_delete
  *   schema_change: fail                              # fail | evolve | ignore
+ *   write_mode: upsert                               # upsert | ordered
+ *   on_truncate: fail                                # fail | delete | ignore
+ *   foreign_keys: enforce                            # enforce | ignore: the sink's session skips foreign key checks
+ *   commit_table: arus_commits                       # write_mode ordered: applied committables
  *   batch_size: 500
  * </pre>
+ *
+ * {@code write_mode: upsert} writes the last change per row of each checkpoint, in any order across rows.
+ * {@code write_mode: ordered} writes every change in source order, so the target passes through the source's states
+ * and constraints across rows that the source also enforces hold (roadmap M1.5 finding 8). It needs sink parallelism
+ * 1, keeps every change of an interval in memory, and records applied checkpoints in {@code commit_table}, which the
+ * sink creates if it is missing.
+ *
+ * {@code on_truncate} says what a truncate at the source does: {@code fail} stops the pipeline with TRUNCATED, so
+ * the target is not left silently holding rows the source no longer has; {@code delete} removes every row of the
+ * table as {@code on_delete} removes one (DELETE, or setting the soft delete column; nothing under ignore), in one
+ * transaction with the other changes, which needs sink parallelism 1; {@code ignore} keeps the rows.
+ *
+ * {@code foreign_keys: ignore} turns foreign key checks off in the sink's own session: {@code SET SESSION
+ * foreign_key_checks = 0} on MySQL, {@code SET session_replication_role = replica} on PostgreSQL. The latter needs a
+ * superuser or the SET privilege on that parameter (PostgreSQL 15), and also keeps the target's triggers and
+ * cascading foreign key actions from firing for the sink's writes. The target then holds what the source holds,
+ * in whatever order rows arrive; other sessions still see the constraints.
  */
 public final class JdbcSinkPlugin implements SinkPlugin {
     static final String ID = "arus.jdbc";
@@ -62,6 +83,18 @@ public final class JdbcSinkPlugin implements SinkPlugin {
             p.add(Problem.error(path + ".upsert_key", "only primary_key is supported"));
         if (!Set.of("fail", "evolve", "ignore").contains(c.string("schema_change", "fail")))
             p.add(Problem.error(path + ".schema_change", "must be fail, evolve or ignore"));
+        if (!Set.of("upsert", "ordered").contains(c.string("write_mode", "upsert")))
+            p.add(Problem.error(path + ".write_mode", "must be upsert or ordered"));
+        if (c.has("commit_table") && !c.string("write_mode", "upsert").equals("ordered"))
+            p.add(Problem.warning(path + ".commit_table", "is used only with write_mode ordered"));
+        String onTruncate = c.string("on_truncate", "fail");
+        if (!Set.of("fail", "delete", "ignore").contains(onTruncate))
+            p.add(Problem.error(path + ".on_truncate", "must be fail, delete or ignore"));
+        else if (onTruncate.equals("delete") && onDelete.equals("ignore"))
+            p.add(Problem.warning(path + ".on_truncate", "delete removes rows as on_delete does, and on_delete is ignore, so a "
+                    + "truncate removes nothing"));
+        if (!Set.of("enforce", "ignore").contains(c.string("foreign_keys", "enforce")))
+            p.add(Problem.error(path + ".foreign_keys", "must be enforce or ignore"));
         if (c.integer("batch_size", 500) < 1) p.add(Problem.error(path + ".batch_size", "must be at least 1"));
         String pw = c.reference("password");
         if (pw != null && !pw.isEmpty() && !Secrets.isReference(pw))
@@ -83,12 +116,21 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                     + conn.getMetaData().getDatabaseProductVersion()));
             Dialect d = Dialect.of(c.string("url"));
             boolean evolve = c.string("schema_change", "fail").equals("evolve");
+            if (ordered(c)) checks.add(commitTableCheck(conn, d, c));
+            if (foreignKeysIgnored(c)) {
+                String refused = sessionSetupRefused(conn, d, c);
+                checks.add(new ProbeResult.Check("foreign_keys: ignore", refused == null, refused == null
+                        ? "the session may turn foreign key checks off" : "the session may not turn foreign key checks off: "
+                        + refused + (d == Dialect.POSTGRES ? " (needs a superuser, or GRANT SET ON PARAMETER "
+                        + "session_replication_role on PostgreSQL 15 and later)" : "")));
+            }
             for (String target : c.stringMap("table_mapping").values()) {
                 TargetCatalog.Table t = TargetCatalog.read(conn, d, target);
                 if (t == null) {
                     checks.add(new ProbeResult.Check("table " + target, false, "does not exist"));
                     continue;
                 }
+                constraintChecks(conn, d, target, t, c, checks);
                 if (d != Dialect.POSTGRES) {
                     checks.add(new ProbeResult.Check("table " + target, true, "exists"));
                     continue;
@@ -115,15 +157,102 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         return new ProbeResult(checks);
     }
 
+    /**
+     * The target's constraints across rows as WARN checks. Probe does not know the sink's parallelism; the checks are
+     * those of one subtask, and validate repeats them with the real parallelism, where some become errors.
+     */
+    private static void constraintChecks(Connection conn, Dialect d, String target, TargetCatalog.Table t, Config c,
+                                         List<ProbeResult.Check> checks) throws SQLException {
+        Set<String> targets = new HashSet<>();
+        for (String m : c.stringMap("table_mapping").values()) targets.add(TargetCatalog.qualified(conn, d, m));
+        String q = TargetCatalog.qualified(conn, d, target);
+        for (Problem pr : TargetConstraints.check("", q, TargetCatalog.constraints(conn, d, target, t.primaryKey()), targets, 1,
+                ordered(c), foreignKeysIgnored(c), c.string("on_delete", "delete"), d))
+            checks.add(ProbeResult.Check.warn("table " + target + " constraints", pr.message()));
+    }
+
+    static boolean ordered(Config c) { return c.string("write_mode", "upsert").equals("ordered"); }
+
+    static boolean foreignKeysIgnored(Config c) { return c.string("foreign_keys", "enforce").equals("ignore"); }
+
+    /** The statement that turns foreign key checks off for the session; null when {@code foreign_keys: enforce}. */
+    static String sessionSetup(Config c, Dialect d) {
+        if (!foreignKeysIgnored(c)) return null;
+        return d == Dialect.POSTGRES ? "SET session_replication_role = replica" : "SET SESSION foreign_key_checks = 0";
+    }
+
+    /** Whether the user may run {@link #sessionSetup}; tried in a transaction that is rolled back. Null if it may. */
+    static String sessionSetupRefused(Connection conn, Dialect d, Config c) {
+        String setup = sessionSetup(c, d);
+        if (setup == null) return null;
+        try {
+            boolean auto = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try (var st = conn.createStatement()) {
+                st.execute(d == Dialect.POSTGRES ? "SET LOCAL session_replication_role = replica" : setup);
+            } finally {
+                conn.rollback();
+                if (d == Dialect.MYSQL) try (var st = conn.createStatement()) { st.execute("SET SESSION foreign_key_checks = 1"); }
+                conn.setAutoCommit(auto);
+            }
+            return null;
+        } catch (SQLException e) {
+            return SqlErrors.describe(e);
+        }
+    }
+
+    static String commitTable(Config c) { return c.string("commit_table", "arus_commits"); }
+
+    /** write_mode ordered: the commit table exists, or the sink can create it when the job is built. */
+    private static ProbeResult.Check commitTableCheck(Connection conn, Dialect d, Config c) throws SQLException {
+        String name = commitTable(c);
+        if (TargetCatalog.read(conn, d, name) != null) return new ProbeResult.Check("commit table " + name, true, "exists");
+        boolean may = true;
+        if (d == Dialect.POSTGRES) {
+            int i = name.indexOf('.');
+            try (var ps = conn.prepareStatement("SELECT has_schema_privilege(?, 'CREATE')")) {
+                ps.setString(1, i < 0 ? "public" : name.substring(0, i));
+                try (var rs = ps.executeQuery()) {
+                    may = rs.next() && rs.getBoolean(1);
+                }
+            }
+        }
+        return new ProbeResult.Check("commit table " + name, may, may ? "missing; created when the job is built"
+                : "missing, and the user may not create it");
+    }
+
     static String target(Config c, String source) { return c.stringMap("table_mapping").getOrDefault(source, source); }
 
     @Override
-    public List<Problem> acceptsSchema(Config c, Schema schema) {
+    public List<Problem> acceptsSchema(Config c, Schema schema) { return acceptsSchema(c, schema, 1); }
+
+    /** Also the target's constraints across rows ({@link TargetConstraints}), which depend on the sink's parallelism. */
+    @Override
+    public List<Problem> acceptsSchema(Config c, Schema schema, int parallelism) {
         List<Problem> p = new ArrayList<>();
         String path = c.path();
         Dialect d = Dialect.of(c.string("url"));
+        if (c.string("on_truncate", "fail").equals("delete") && parallelism > 1)
+            p.add(Problem.error(path + ".on_truncate", "delete needs sink parallelism 1, it is " + parallelism + ": the "
+                    + "table's rows are spread over the subtasks, and a truncate committed by one would not order with the "
+                    + "rows the others commit"));
+        if (ordered(c) && parallelism > 1)
+            p.add(Problem.error(path + ".write_mode", "ordered needs sink parallelism 1, it is " + parallelism + ": changes of "
+                    + "different subtasks are committed in separate transactions, so the source order is lost"));
         Set<String> mapped = new HashSet<>(c.stringMap("table_mapping").keySet());
         try (Connection conn = TargetCatalog.connect(c)) {
+            if (foreignKeysIgnored(c)) {
+                String refused = sessionSetupRefused(conn, d, c);
+                if (refused != null)
+                    p.add(Problem.error(path + ".foreign_keys", "ignore: the user may not turn foreign key checks off: " + refused
+                            + (d == Dialect.POSTGRES ? "; it needs a superuser, or GRANT SET ON PARAMETER "
+                            + "session_replication_role (PostgreSQL 15 and later)" : "")));
+                else if (d == Dialect.POSTGRES)
+                    p.add(Problem.warning(path + ".foreign_keys", "ignore runs the sink's session with session_replication_role "
+                            + "replica: the target's triggers and cascading foreign key actions do not fire for its writes"));
+            }
+            Set<String> targets = new HashSet<>();
+            for (Schema.Table s : schema.tables()) targets.add(TargetCatalog.qualified(conn, d, target(c, s.name())));
             for (Schema.Table s : schema.tables()) {
                 mapped.remove(s.name());
                 String tname = target(c, s.name());
@@ -154,6 +283,9 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                         p.add(Problem.warning(at, f.name() + " can be NULL at the source but is NOT NULL in " + tname));
                     }
                 }
+                p.addAll(TargetConstraints.check(at, TargetCatalog.qualified(conn, d, tname),
+                        TargetCatalog.constraints(conn, d, tname, t.primaryKey()), targets, parallelism,
+                        ordered(c), foreignKeysIgnored(c), c.string("on_delete", "delete"), d));
                 if (c.string("on_delete", "delete").equals("soft_delete")) {
                     String sd = c.string("soft_delete_column");
                     TargetCatalog.Column col = t.columns().get(sd);
@@ -178,6 +310,7 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         Dialect d = Dialect.of(c.string("url"));
         String onDelete = c.string("on_delete", "delete");
         List<TablePlan> plans = new ArrayList<>();
+        CommitMarks marks = null;
         try (Connection conn = TargetCatalog.connect(c)) {
             for (Schema.Table s : ctx.schema().tables()) {
                 String tname = target(c, s.name());
@@ -193,13 +326,23 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                 String where = s.primaryKey().stream().map(k -> d.quote(k) + " = " + d.placeholder(t.columns().get(k).dbType()))
                         .collect(Collectors.joining(" AND "));
                 String table = d.table(tname);
+                boolean truncates = c.string("on_truncate", "fail").equals("delete");
+                String sd = onDelete.equals("soft_delete") ? d.quote(c.string("soft_delete_column")) : null;
                 plans.add(new TablePlan(s.name(), tname,
                         d.upsert(table, cols, ph, s.primaryKey()),
                         onDelete.equals("delete") ? "DELETE FROM " + table + " WHERE " + where : null,
-                        onDelete.equals("soft_delete")
-                                ? "UPDATE " + table + " SET " + d.quote(c.string("soft_delete_column")) + " = ? WHERE " + where : null,
+                        sd != null ? "UPDATE " + table + " SET " + sd + " = ? WHERE " + where : null,
+                        !truncates || onDelete.equals("ignore") ? null
+                                : sd != null ? "UPDATE " + table + " SET " + sd + " = ? WHERE " + sd + " IS NULL"
+                                : "DELETE FROM " + table,
                         s.fields().stream().map(Schema.Field::type).toArray(LogicalType[]::new),
                         s.primaryKey().stream().mapToInt(s::indexOf).toArray()));
+            }
+            if (ordered(c)) {
+                marks = CommitMarks.of(d, commitTable(c));
+                try (var st = conn.createStatement()) {
+                    st.execute(marks.create());
+                }
             }
         } catch (SQLException e) {
             throw new IllegalStateException("cannot read the target catalog: " + e.getMessage(), e);
@@ -209,7 +352,8 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         conn.put("url", c.reference("url"));
         conn.put("username", c.reference("username"));
         conn.put("password", c.reference("password") == null ? "" : c.reference("password"));
-        return new JdbcSink(conn, plans, c.integer("batch_size", 500), ctx.wireSchema(), ctx.decryptor());
+        return new JdbcSink(conn, plans, c.integer("batch_size", 500), ctx.wireSchema(), ctx.decryptor(), marks, sessionSetup(c, d),
+                c.string("on_truncate", "fail"));
     }
 
     @Override

@@ -45,7 +45,7 @@ import org.apache.flink.cdc.connectors.postgres.source.offset.PostgresOffsetFact
  */
 public final class PostgresCdcPlugin implements SourcePlugin {
     static final String ID = "arus.cdc-postgres";
-    static final Set<String> OPERATIONS = Set.of("snapshot", "insert", "update", "delete");
+    static final Set<String> OPERATIONS = Set.of("snapshot", "insert", "update", "delete", "truncate");
 
     @Override public String id() { return ID; }
 
@@ -82,7 +82,7 @@ public final class PostgresCdcPlugin implements SourcePlugin {
     }
 
     static List<String> operations(Config c) {
-        return c.has("operations") ? c.strings("operations") : List.of("snapshot", "insert", "update", "delete");
+        return c.has("operations") ? c.strings("operations") : List.of("snapshot", "insert", "update", "delete", "truncate");
     }
 
     /**
@@ -206,12 +206,15 @@ public final class PostgresCdcPlugin implements SourcePlugin {
         if (ops.contains("insert")) listen.add(ArusRecord.Op.CREATE);
         if (ops.contains("update")) listen.add(ArusRecord.Op.UPDATE);
         if (ops.contains("delete")) listen.add(ArusRecord.Op.DELETE);
+        if (ops.contains("truncate")) listen.add(ArusRecord.Op.TRUNCATE);
         String slot = c.sub("slot").string("name");
         List<String> tables = c.strings("tables");
         Properties dbz = new Properties();
         dbz.setProperty("publication.name", publicationName(c));
         dbz.setProperty("publication.autocreate.mode", "filtered");   // only the listed tables; no superuser needed
         dbz.setProperty("decimal.handling.mode", "precise");
+        // TRUNCATE as an event; the sink decides with on_truncate (roadmap M1.5 finding 9)
+        dbz.setProperty("truncate.handling.mode", "include");
         // declared lengths of text columns in the event schema, so a changed varchar(n) is noticed (RecordConverter)
         dbz.setProperty("column.propagate.source.type", ".*");
         RecordConverter converter = new RecordConverter(ctx.schema(), listen, ID, ctx.schemaChange(), currentLsn(c));

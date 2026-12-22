@@ -26,8 +26,17 @@ final class JdbcSink implements Sink<ArusRecord>, SupportsCommitter<Changes> {
     private final int batchSize;
     private final Schema wireSchema;
     private final RecordDecryptor decryptor;
+    /** {@code write_mode: ordered}; null under {@code upsert}. */
+    private final CommitMarks marks;
+    /** Run once per connection, e.g. to turn foreign key checks off; null for none. */
+    private final String sessionSetup;
+    private final String onTruncate;
 
-    JdbcSink(Map<String, Object> connection, List<TablePlan> plans, int batchSize, Schema wireSchema, RecordDecryptor decryptor) {
+    JdbcSink(Map<String, Object> connection, List<TablePlan> plans, int batchSize, Schema wireSchema, RecordDecryptor decryptor,
+             CommitMarks marks, String sessionSetup, String onTruncate) {
+        this.onTruncate = onTruncate;
+        this.marks = marks;
+        this.sessionSetup = sessionSetup;
         this.connection = connection;
         this.plans = plans;
         this.batchSize = batchSize;
@@ -36,15 +45,15 @@ final class JdbcSink implements Sink<ArusRecord>, SupportsCommitter<Changes> {
     }
 
     @Override
-    public SinkWriter<ArusRecord> createWriter(WriterInitContext context) { return new JdbcWriter(plans); }
+    public SinkWriter<ArusRecord> createWriter(WriterInitContext context) { return new JdbcWriter(plans, marks != null, onTruncate); }
 
     @Override
     @SuppressWarnings("deprecation")
-    public SinkWriter<ArusRecord> createWriter(InitContext context) { return new JdbcWriter(plans); }
+    public SinkWriter<ArusRecord> createWriter(InitContext context) { return new JdbcWriter(plans, marks != null, onTruncate); }
 
     @Override
     public Committer<Changes> createCommitter(CommitterInitContext context) {
-        return new JdbcCommitter(connection, plans, batchSize, decryptor, context.metricGroup());
+        return new JdbcCommitter(connection, plans, batchSize, decryptor, marks, sessionSetup, context.metricGroup());
     }
 
     @Override

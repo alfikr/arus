@@ -19,7 +19,9 @@ public class PipelineStop extends SuppressRestartsException {
         /** New nullable columns under {@code schema_change: evolve}; see {@link #added()}. */
         SCHEMA_EVOLVED,
         /** The source cannot continue without a gap, e.g. a replication slot that was invalidated. */
-        SOURCE_LOST
+        SOURCE_LOST,
+        /** A source table was truncated and the sink does not follow truncates ({@code on_truncate: fail}). */
+        TRUNCATED
     }
 
     private final Status status;

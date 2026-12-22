@@ -27,6 +27,8 @@ final class UpsertKeySelector implements KeySelector<ArusRecord, String> {
         }
         int[] idx = keyIndex.get(r.table());
         StringBuilder b = new StringBuilder(r.table());
+        // a truncate has no row; the sink accepts it only with one subtask, where any key does
+        if (r.op() == ArusRecord.Op.TRUNCATE) return b.toString();
         if (idx == null || idx.length == 0) return b.append('\u0001').append(r.recordId()).toString();
         for (int i : idx) {
             Object v = r.value(i);

@@ -34,7 +34,7 @@ import org.apache.flink.util.SerializedThrowable;
  * arus plugin install &lt;jar&gt; [--plugins DIR]
  * arus keygen                  key secret for protect.key (spec §5.10), on stdout
  * </pre>
- * Exit codes: 0 ok, 1 invalid pipeline or failed job, 2 usage, 3 SCHEMA_CHANGED, 4 SOURCE_LOST; {@code monitor}
+ * Exit codes: 0 ok, 1 invalid pipeline or failed job, 2 usage, 3 SCHEMA_CHANGED, 4 SOURCE_LOST, 5 TRUNCATED; {@code monitor}
  * also 10 for WARN and 11 for CRITICAL.
  *
  * {@code run} also stands in for the control plane (M4) where the spec puts work outside the job: it runs the
@@ -149,7 +149,7 @@ public final class Main {
         return 0;
     }
 
-    static final int SCHEMA_CHANGED = 3, SOURCE_LOST = 4, MONITOR_WARN = 10, MONITOR_CRITICAL = 11;
+    static final int SCHEMA_CHANGED = 3, SOURCE_LOST = 4, TRUNCATED = 5, MONITOR_WARN = 10, MONITOR_CRITICAL = 11;
 
     static int probe(String[] args) throws IOException {
         PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
@@ -229,10 +229,13 @@ public final class Main {
         long monitorEvery = Long.parseLong(opt(args, "--monitor-interval", "30")) * 1000L;
         String metricsPort = opt(args, "--metrics-port", null);
 
+        Path tmp = RunTmp.create();
         while (true) {
             Integer lost = checkSourceBeforeStart(c, restore != null);
             if (lost != null) return lost;
             Configuration conf = new Configuration();
+            // per process, so what a killed process leaves (Flink's RPC jar) is removed by the next run (RunTmp)
+            conf.setString("io.tmp.dirs", tmp.toString());
             jobConfig(conf, def, checkpoints.toUri().toString());
             conf.setString("taskmanager.numberOfTaskSlots", String.valueOf(Math.max(4, def.runtime().parallelism() + 1)));
             if (metricsPort != null) {
@@ -277,6 +280,12 @@ public final class Main {
                     return SCHEMA_CHANGED;
                 }
                 case SOURCE_LOST -> { return SOURCE_LOST; }
+                case TRUNCATED -> {
+                    System.err.println("arus: the target still holds the table's rows; decide with the sink's on_truncate "
+                            + "(delete or ignore) in a new pipeline version and restore it from the last checkpoint "
+                            + "(run --restore latest)");
+                    return TRUNCATED;
+                }
                 case SCHEMA_EVOLVED -> {
                     c = evolve(def, args, stop);
                     if (c == null) return SCHEMA_CHANGED;
