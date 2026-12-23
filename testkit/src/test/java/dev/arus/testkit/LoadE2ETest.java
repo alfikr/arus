@@ -322,11 +322,14 @@ class LoadE2ETest {
         }
     }
 
-    /** A flight recording per process with -Dload.jfr, profile settings (method samples every 10 ms). */
+    /**
+     * A flight recording per process with -Dload.jfr, profile settings (method samples every 10 ms) unless
+     * -Dload.jfrSettings names another .jfc file.
+     */
     static List<String> jvm() {
         if (JFR == null) return List.of();
         String f = JFR.replaceAll("(\\.jfr)?$", "-" + (++jfrRuns) + ".jfr");
-        return List.of("-XX:StartFlightRecording=settings=profile,filename=" + f + ",dumponexit=true");
+        return List.of("-XX:StartFlightRecording=settings=" + System.getProperty("load.jfrSettings", "profile") + ",filename=" + f + ",dumponexit=true");
     }
 
     static String[] concat(String[] a, String[] b) {
@@ -340,6 +343,30 @@ class LoadE2ETest {
      * reported progress came from, or a later one), an estimated remaining time, one completion with all chunks.
      * The completion comes one checkpoint after the last chunk, so it may follow the equal target by a few seconds.
      */
+    /**
+     * The snapshot rate between the first and the last progress event strictly between 0 and 100% of one process:
+     * chunks committed per second times the chunk size, without the start of the run, the last checkpoint and this
+     * test's own checks, which the end-to-end rate includes. Empty with fewer than two such events.
+     */
+    static String steadyRate(List<com.fasterxml.jackson.databind.JsonNode> all) {
+        List<com.fasterxml.jackson.databind.JsonNode> mid = new ArrayList<>();
+        for (var e : all) {
+            double pct = e.path("data").path("percent").asDouble();
+            if (!e.path("type").asText().equals("arus.snapshot.progress") || pct <= 0 || pct >= 100) continue;
+            // a restored process counts again from its checkpoint: only the events after the last restart
+            if (!mid.isEmpty() && e.path("data").path("chunks_finished").asLong()
+                    < mid.get(mid.size() - 1).path("data").path("chunks_finished").asLong()) mid.clear();
+            mid.add(e);
+        }
+        if (mid.size() < 2) return "";
+        var a = mid.get(0);
+        var b = mid.get(mid.size() - 1);
+        double s = java.time.Duration.between(java.time.Instant.parse(a.path("time").asText()),
+                java.time.Instant.parse(b.path("time").asText())).toMillis() / 1e3;
+        long chunks = b.path("data").path("chunks_finished").asLong() - a.path("data").path("chunks_finished").asLong();
+        return s <= 0 ? "" : String.format("; steady snapshot rate %,.0f rows/s (%d chunks in %.0f s)", chunks * CHUNK / s, chunks, s);
+    }
+
     static void assertSnapshotProgress(Path events, Path log) throws Exception {
         var json = new com.fasterxml.jackson.databind.ObjectMapper();
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
@@ -372,7 +399,7 @@ class LoadE2ETest {
             }
             assertEquals("load@1", e.path("subject").asText());
         }
-        System.out.println("load: snapshot progress events " + percents + (eta ? ", with ETA" : ""));
+        System.out.println("load: snapshot progress events " + percents + (eta ? ", with ETA" : "") + steadyRate(all));
         assertEquals(1, completed, "one completion: " + percents);
         for (int i = 1; i < percents.size(); i++)
             assertTrue(percents.get(i) >= percents.get(i - 1), "progress went back: " + percents);

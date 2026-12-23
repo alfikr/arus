@@ -349,7 +349,23 @@ Temuan:
    - Eksperimen (tidak di-commit): source 2 atau 4 subtask dengan COPY menghasilkan 12.300–12.600 baris/detik. Antrian Debezium lebih besar (`max.batch.size` 10240, `max.queue.size` 40960, `poll.interval.ms` 50) menghasilkan 11.500–13.300, masih dalam derau.
    - Fase snapshot sendiri (dari event progres) memakan 193 dari 210 detik run 2 juta baris, jadi angka di atas bukan efek overhead start atau checkpoint terakhir.
 
-   Pembatas global di sekitar 10–12 ribu baris/detik ini belum ditemukan. Polanya: tidak berubah dengan jumlah reader, spill, target terpisah, atau interval checkpoint. Calon berikutnya untuk diukur: konversi Debezium per chunk (task context baru per chunk, terlihat dari peringatan `slot.drop.on.stop` yang muncul setiap chunk), dan `SELECT count(*)` tiap detik yang dijalankan uji beban sendiri di target.
+   (Satu penyebabnya, jeda 500 ms per chunk, ada di temuan 19.) Pembatas global di sekitar 10–12 ribu baris/detik ini belum ditemukan. Polanya: tidak berubah dengan jumlah reader, spill, target terpisah, atau interval checkpoint. Calon berikutnya untuk diukur: konversi Debezium per chunk (task context baru per chunk, terlihat dari peringatan `slot.drop.on.stop` yang muncul setiap chunk), dan `SELECT count(*)` tiap detik yang dijalankan uji beban sendiri di target.
+
+19. **Pembatas source di temuan 18: jeda 500 ms setiap chunk snapshot.** Dicari dengan rekaman JFR tanpa ambang (`-Dload.jfrSettings=FILE.jfc`; ambang bawaan profil menyembunyikan tunggu di bawah 20 ms).
+   - Flink CDC baru tahu satu chunk selesai ketika `ChangeEventQueue.poll()` Debezium kembali. `poll()` menunggu sampai `max.batch.size` (2048) event terkumpul atau `poll.interval.ms` (bawaan 500 ms) habis. Sisa terakhir setiap chunk selalu kurang dari 2048, jadi setiap chunk diakhiri tunggu penuh 500 ms. Di timeline JFR, chunk 20.000 baris dibaca sekitar 0,55 detik, lalu diam 0,5 detik sebelum split berikut diminta.
+   - Plugin `cdc-postgres` kini memasang `poll.interval.ms: 20`. Batch saat ramai tetap 2048; saat stream sepi fetcher bangun 50 kali per detik, biayanya tidak terukur. Rekaman sesudahnya: semua tunggu poll bertimeout 20 ms.
+   - `LoadE2ETest` kini juga mencetak laju snapshot tunak: chunk yang ter-commit per detik antara event progres pertama dan terakhir yang di antara 0 dan 100%. Laju ujung ke ujung uji 1 juta baris ikut menghitung biaya tetap sekitar 20–25 detik (start JVM dan Flink, checkpoint terakhir, checksum uji), sehingga lebih rendah dari laju snapshot sebenarnya.
+
+   Hasil ukur (1 juta baris, target terpisah, `bulk_write: copy`, `max_buffered_rows` 5000, parallelism 2, checkpoint 10 detik), tiga pasang run diselang-seling dengan build yang sama:
+
+   | `poll.interval.ms` | ujung ke ujung | laju snapshot tunak |
+   |---|---|---|
+   | 500 (lama) | 11.746 / 10.657 / 10.530, rata-rata 10.978 baris/detik | 15.058 / 15.445 / 12.978, rata-rata 14.494 |
+   | 20 | 12.223 / 14.476 / 11.533, rata-rata 12.744 baris/detik | 15.125 / 19.260 / 15.130, rata-rata 16.505 |
+
+   Naik sekitar 16% ujung ke ujung dan 14% tunak; ketiga pasangan berpihak ke 20 ms. Derau antar run besar (±15%), jadi angka satu run tidak cukup untuk membandingkan varian. Eksperimen satu run di temuan 18 (source 2 atau 4 subtask, antrian Debezium besar) karenanya belum membedakan apa pun.
+
+   Yang tersisa sesudah jeda hilang: tidak ada thread yang jenuh (snapshot reader sekitar 47% satu core, task source 20%, tiap subtask sink 14% CPU ditambah sekitar 30% menunggu PostgreSQL target untuk spill dan COPY). Pipeline saling menahan: commit dan spill berjalan di thread task sink, dan selama itu source tertahan backpressure. Buffer jaringan Flink yang lebih besar (16 buffer per channel, 64 floating, 128 MB) tidak mengubah apa pun (13.101 baris/detik, satu run). Langkah berikutnya yang menjanjikan tetap snapshot paralel di source (temuan 17, langkah 2): satu reader menghasilkan sekitar 36.000 baris/detik saat aktif, jadi pembatasnya kini cara pipeline bergantian menunggu, bukan satu komponen.
 
 ## Struktur repo
 
