@@ -416,6 +416,7 @@ sink:
   foreign_keys: enforce               # enforce | ignore (arus.jdbc)
   max_buffered_rows: 100000           # perubahan per subtask di memori; 0: tanpa batas (arus.jdbc)
   spill_table: arus_spill             # tempat buffer yang penuh sampai checkpoint-nya selesai (arus.jdbc)
+  bulk_write: copy                    # copy (bawaan PostgreSQL) | batch (arus.jdbc)
 ```
 
 **Apa yang tidak berlaku.**
@@ -457,6 +458,15 @@ sink:
   - Batch yang semuanya sudah hilang berarti committable itu sudah diterapkan sebelum restore, jadi dilewati. Batch yang hilang sebagian atau kurang baris adalah galat.
   - Batch dari checkpoint yang tidak pernah selesai tidak pernah diterapkan, dan dihapus sesudah 30 hari.
   - Harganya: perubahan yang di-spill ditulis dua kali ke tujuan.
+
+**Tulis bulk (`bulk_write`).** Di PostgreSQL, bawaannya `copy`:
+- Upsert satu tabel yang terkumpul dalam satu transaksi commit dikirim dengan `COPY` ke tabel staging sementara milik sesi sink.
+- Lalu satu `INSERT … SELECT … ON CONFLICT` memindahkannya ke tabel tujuan, dalam transaksi yang sama.
+- Kolom staging bertipe sama dengan parameter upsert baris per baris, dan SELECT memakai ekspresi yang sama (`CAST(… AS jsonb)`), jadi tujuan mengonversi nilai persis seperti pada upsert biasa.
+- `DISTINCT ON` key dengan urutan masuk menyisakan perubahan terakhir per baris, sama dengan menjalankan upsert-nya bergantian.
+- Titik flush sama dengan jalur baris per baris (pergantian statement di `write_mode: ordered`, truncate, akhir batch spill), jadi urutan terhadap delete tidak berubah.
+- Kurang dari 200 upsert, dan semua delete, tetap ditulis baris per baris.
+- `batch` menulis baris per baris. MySQL hanya mendukung `batch`; `copy` di MySQL adalah galat validasi.
 
 **Perubahan schema di sumber.** `schema_change` menentukan reaksi pipeline:
 - `fail` (bawaan): pipeline berhenti dengan status `SCHEMA_CHANGED`. Pemakai membuat versi pipeline baru, yang di-deploy lewat savepoint, sehingga posisi source tidak hilang.

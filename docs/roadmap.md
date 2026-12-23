@@ -330,6 +330,26 @@ Temuan:
    Langkah berikut yang menjanjikan (belum dikerjakan):
    1. Jalur bulk untuk baris snapshot di PostgreSQL: `COPY` biner ke tabel staging, lalu `INSERT … SELECT … ON CONFLICT`, dalam transaksi commit yang sama. Plafon target yang diukur sekitar 10× laju sekarang.
    2. Sesudah itu, snapshot paralel di source. Flink CDC membagi chunk ke beberapa reader, dan stream split baru diberikan sesudah checkpoint yang menyusul selesainya semua chunk, sehingga urutan per key tetap terjaga. Kapabilitas `ordering: global` dan `parallelism.max: 1` harus dipisah antara fase snapshot dan fase stream, dan aturan FK (temuan no. 8) perlu ditinjau ulang.
+18. **Jalur COPY di sink PostgreSQL (`bulk_write: copy`, bawaan).** Langkah no. 1 dari temuan 17 (§5.8 "Tulis bulk").
+   - Upsert satu tabel dikumpulkan sampai 5.000 baris atau sampai titik flush jalur lama, lalu ditulis dengan `COPY` teks ke tabel temp `arus_stage_<n>` dan `INSERT … SELECT DISTINCT ON (key) … ON CONFLICT`, dalam transaksi commit yang sama.
+   - Kurang dari 200 upsert tetap di-bind baris per baris. Metrik baru `arus_sink_copied_rows_total`.
+   - `PgCopyTest` menulis data yang sama lewat COPY dan lewat batch ke dua tabel, lalu membandingkan keduanya dengan `EXCEPT`. Datanya memuat NULL, tab/newline/backslash/emoji, bytea, jsonb, uuid, NaN/Infinity, tanggal BC dan `infinity`, update berulang di `write_mode: ordered`, serta delete di tengahnya. Hasilnya identik. Uji juga memastikan 2.800 upsert lewat COPY dan 2 lewat bind.
+
+   Hasil ukur (target terpisah, `max_buffered_rows: 20000`, parallelism 2, checkpoint 10 detik):
+
+   | Run | `batch` | `copy` |
+   |---|---|---|
+   | 2 juta baris, ujung ke ujung | 9.533 baris/detik | 9.975 baris/detik |
+   | task sink sibuk (rata-rata busyTime) | sekitar 45% | 28% |
+
+   Sink jadi jauh lebih ringan, tetapi throughput ujung ke ujung hanya naik sekitar 5%. Pembatasnya kini rantai source:
+   - Task source idle 54% menunggu fetcher Flink CDC, dan fetcher menunggu `ChangeEventQueue` Debezium.
+   - Tidak ada thread yang jenuh: snapshot reader 30% satu core, task source 20%, sink 13%.
+   - PostgreSQL sumber sanggup membaca 200.000 baris tabel itu dalam 0,9 detik.
+   - Eksperimen (tidak di-commit): source 2 atau 4 subtask dengan COPY menghasilkan 12.300–12.600 baris/detik. Antrian Debezium lebih besar (`max.batch.size` 10240, `max.queue.size` 40960, `poll.interval.ms` 50) menghasilkan 11.500–13.300, masih dalam derau.
+   - Fase snapshot sendiri (dari event progres) memakan 193 dari 210 detik run 2 juta baris, jadi angka di atas bukan efek overhead start atau checkpoint terakhir.
+
+   Pembatas global di sekitar 10–12 ribu baris/detik ini belum ditemukan. Polanya: tidak berubah dengan jumlah reader, spill, target terpisah, atau interval checkpoint. Calon berikutnya untuk diukur: konversi Debezium per chunk (task context baru per chunk, terlihat dari peringatan `slot.drop.on.stop` yang muncul setiap chunk), dan `SELECT count(*)` tiap detik yang dijalankan uji beban sendiri di target.
 
 ## Struktur repo
 

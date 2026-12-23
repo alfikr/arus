@@ -43,7 +43,7 @@ import org.junit.jupiter.api.Test;
  * {@code -Dload.targetPort=55512} puts {@code ld_dst} on a second PostgreSQL ({@code docker compose --profile load},
  * service {@code postgres-target}), so source and target do not share a server and the slot holds only the source's
  * WAL; {@code -Dload.jfr=FILE} records the pipeline process with Java Flight Recorder (each process its own file);
- * {@code -Dload.urlParams=?k=v} is appended to the sink URL. Results: docs/roadmap.md, M1.5 finding 17.
+ * {@code -Dload.urlParams=?k=v} is appended to the sink URL; {@code -Dload.bulk=batch} writes row by row. Results: docs/roadmap.md, M1.5 finding 17.
  */
 class LoadE2ETest {
     static final int ROWS = Integer.getInteger("load.rows", 60_000);
@@ -57,6 +57,8 @@ class LoadE2ETest {
     static final String JFR = System.getProperty("load.jfr");
     /** Appended to the sink URL, e.g. {@code ?reWriteBatchedInserts=false} to compare. */
     static final String URL_PARAMS = System.getProperty("load.urlParams", "");
+    /** {@code bulk_write} of the sink: copy (the PostgreSQL default) or batch. */
+    static final String BULK = System.getProperty("load.bulk");
     static int jfrRuns;
     /** About 20 chunks for the default size, so the progress moves in steps; 20000 rows a chunk at most. */
     static final int CHUNK = Math.max(1_000, Math.min(20_000, ROWS / 20));
@@ -191,7 +193,8 @@ class LoadE2ETest {
                 run.progress-step=5
                 connector.arus.cdc-postgres.chunk_size=%d
                 connector.arus.jdbc.max_buffered_rows=%d
-                """.formatted(events, CHUNK, MAX_BUFFERED));
+                """.formatted(events, CHUNK, MAX_BUFFERED)
+                + (BULK == null ? "" : "connector.arus.jdbc.bulk_write=" + BULK + "\n"));
         return f;
     }
 
