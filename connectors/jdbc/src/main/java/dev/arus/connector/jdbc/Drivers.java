@@ -19,13 +19,43 @@ final class Drivers {
     private Drivers() {}
 
     private static final Driver POSTGRES = own(new org.postgresql.Driver());
-    private static final Driver MYSQL = own(mysql());
 
-    private static Driver mysql() {
-        try {
-            return new com.mysql.cj.jdbc.Driver();
-        } catch (SQLException e) {
-            throw new IllegalStateException("MySQL driver", e);
+    /**
+     * Loaded on the first MySQL URL only. Connector/J starts a thread that closes abandoned connections when its
+     * driver class loads; this plugin closes every connection it opens, and the thread would keep the job's
+     * classloader after the job (roadmap M1.5 finding 20), so it is switched off first. The property name is
+     * relocated together with the driver, so it concerns this plugin's copy only.
+     */
+    private static final class MySql {
+        static final Driver DRIVER;
+
+        static {
+            if (System.getProperty("com.mysql.cj.disableAbandonedConnectionCleanup") == null)
+                System.setProperty("com.mysql.cj.disableAbandonedConnectionCleanup", "true");
+            try {
+                DRIVER = own(new com.mysql.cj.jdbc.Driver());
+            } catch (SQLException e) {
+                throw new IllegalStateException("MySQL driver", e);
+            }
+        }
+    }
+
+    /**
+     * Deregisters every JDBC driver of this plugin's classloader that is still in DriverManager (this plugin's own
+     * are taken out when they load, but another library of the job, such as Calcite in arus-job.jar, may have put
+     * one there): run when Flink releases the job's classloader. DriverManager lets only a class that can see a
+     * driver deregister it, so this is done here, in the plugin's classloader.
+     */
+    static void deregisterAll() {
+        ClassLoader own = Drivers.class.getClassLoader();
+        for (var e = DriverManager.getDrivers(); e.hasMoreElements(); ) {
+            Driver d = e.nextElement();
+            if (d.getClass().getClassLoader() != own) continue;
+            try {
+                DriverManager.deregisterDriver(d);
+            } catch (SQLException | SecurityException ignored) {
+                // nothing more to do; the classloader then stays until the process ends
+            }
         }
     }
 
@@ -44,7 +74,7 @@ final class Drivers {
     }
 
     static Connection connect(String url, Properties p) throws SQLException {
-        Driver d = url.startsWith("jdbc:postgresql:") ? POSTGRES : url.startsWith("jdbc:mysql:") ? MYSQL : null;
+        Driver d = url.startsWith("jdbc:postgresql:") ? POSTGRES : url.startsWith("jdbc:mysql:") ? MySql.DRIVER : null;
         if (d == null) throw new SQLException("no driver for this URL (postgresql and mysql are supported)", "08001");
         Connection c = d.connect(url, p);
         if (c == null) throw new SQLException("the driver does not accept this URL", "08001");

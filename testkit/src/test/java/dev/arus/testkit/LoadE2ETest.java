@@ -36,7 +36,8 @@ import org.junit.jupiter.api.Test;
  * spilled. It also follows the snapshot progress events ({@code --events}): the percentage only rises, also across the
  * restore, a remaining time is estimated, and {@code arus.snapshot.completed} comes once, with every chunk finished.
  *
- * Small by default, so it runs with the other end-to-end tests. As a load test:
+ * Small by default, so it runs with the other end-to-end tests, yet large enough that the snapshot spans several
+ * checkpoints (the target grows only when one completes) and the kill lands in the middle of it. As a load test:
  * {@code -Dload.rows=5000000 -Dload.heap=512m -Dload.maxBuffered=20000 -Dload.parallelism=2 -Dload.interval=10s}.
  * {@code -Dload.maxBuffered=0} turns the bound off (to see what the heap does without it); {@code -Dload.kill=false}
  * skips the kill. Uses its own databases {@code ld_src} and {@code ld_dst}. For measurements:
@@ -46,11 +47,11 @@ import org.junit.jupiter.api.Test;
  * {@code -Dload.urlParams=?k=v} is appended to the sink URL; {@code -Dload.bulk=batch} writes row by row. Results: docs/roadmap.md, M1.5 finding 17.
  */
 class LoadE2ETest {
-    static final int ROWS = Integer.getInteger("load.rows", 60_000);
+    static final int ROWS = Integer.getInteger("load.rows", 200_000);
     static final String HEAP = System.getProperty("load.heap", "512m");
     static final int MAX_BUFFERED = Integer.getInteger("load.maxBuffered", 5_000);
     static final int PARALLELISM = Integer.getInteger("load.parallelism", 2);
-    static final String INTERVAL = System.getProperty("load.interval", "5s");
+    static final String INTERVAL = System.getProperty("load.interval", "2s");
     static final boolean KILL = !"false".equals(System.getProperty("load.kill"));
     static final int METRICS = 19261;
     static final int TARGET_PORT = Integer.getInteger("load.targetPort", 55510);
@@ -291,6 +292,9 @@ class LoadE2ETest {
                     changed = true;
                     changedAt = copied;
                 }
+                // the target grows a checkpoint at a time; a snapshot read whole within the first ones leaves no middle
+                assertTrue(killed || copied < ROWS, "the snapshot was done before the kill: raise -Dload.rows or shorten "
+                        + "-Dload.interval (" + copied + " target rows)");
                 // kill -9 once batches were spilled and a checkpoint holds them, in the middle of the snapshot
                 if (changed && !killed && peak.spilled > 0 && hasCheckpoint(chk) && copied < ROWS) {
                     p.destroyForcibly().waitFor();

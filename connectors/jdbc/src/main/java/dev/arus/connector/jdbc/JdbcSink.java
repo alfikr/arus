@@ -57,7 +57,11 @@ final class JdbcSink implements Sink<ArusRecord>, SupportsCommitter<Changes> {
     }
 
     @Override
-    public SinkWriter<ArusRecord> createWriter(WriterInitContext context) { return writer(context.metricGroup()); }
+    public SinkWriter<ArusRecord> createWriter(WriterInitContext context) {
+        // what the job left in DriverManager would keep its classloader after the job (roadmap M1.5 finding 20)
+        context.getUserCodeClassLoader().registerReleaseHookIfAbsent("arus.jdbc.release", Drivers::deregisterAll);
+        return writer(context.metricGroup());
+    }
 
     @Override
     @SuppressWarnings("deprecation")

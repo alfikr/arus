@@ -275,6 +275,11 @@ Semua source dan sink, termasuk yang bawaan (`kafka`, `cdc`, `file`, `jdbc`, …
 - Plugin WAJIB men-*shade* dependensinya sendiri (direlokasi ke paket pribadi plugin, mis. `arus.shaded.<plugin>.com.fasterxml.jackson`). Yang boleh diambil dari engine hanya **Arus SPI** dan API Flink yang disediakan runtime. Semua plugin dimuat di classloader job Flink yang sama; Arus tidak memakai classloader per plugin.
 - Arus menyediakan templat build plugin (Maven/Gradle) dengan relokasi yang sudah diatur. Test kit (lihat Uji kesesuaian) WAJIB menolak JAR yang memuat kelas di luar paket pribadinya selain Arus SPI dan API Flink. Satu job Flink memuat banyak connector dalam satu classloader, dan spike sudah menunjukkan bentroknya: Debezium membawa Jackson lama yang mematahkan Jackson milik engine, dan source CDC diam-diam butuh `flink-connector-base` serta `flink-table-api-java`.
 - Engine memverifikasi hash JAR saat dipasang dan sebelum dimuat ke job, sama seperti artefak ONNX (§12).
+- Plugin WAJIB melepas apa pun yang hidup lebih lama dari job dan menunjuk ke classloader job: thread milik pustaka yang dibundel, driver JDBC di `DriverManager`, pool koneksi di field statis. Di cluster Flink, setiap job memuat ulang `arus-job.jar` dan semua plugin di classloader baru, di task manager maupun job manager. Satu referensi yang tertinggal menahan semua kelas job itu di metaspace, sampai proses cluster mati kehabisan metaspace sesudah belasan job. Titik pelepasannya:
+  - di task manager, hook `getUserCodeClassLoader().registerReleaseHookIfAbsent(...)` dari `SourceReaderContext` atau `WriterInitContext`, yang dijalankan Flink saat classloader job dilepas;
+  - di job manager, `close()` enumerator. Enumerator juga ditutup saat failover, lalu dibuat lagi di classloader yang sama; apa yang dilepas di sana harus bisa dibuat ulang.
+
+  `DriverManager` hanya mengizinkan kelas yang bisa melihat sebuah driver untuk mencabutnya, jadi pencabutan dijalankan dari kelas plugin. Plugin yang memakai driver JDBC lewat instance-nya sendiri tidak memuat file `META-INF/services/java.sql.Driver`, supaya `DriverManager` tidak memuat driver itu atas namanya. `ClassLoaderLeakE2ETest` di test kit menjalankan 30 job berturut-turut di satu cluster.
 
 **Descriptor.**
 
