@@ -38,6 +38,11 @@
       <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
     </dependency>
     <dependency>
+      <groupId>dev.arus</groupId><artifactId>arus-connector-cdc-sqlserver</artifactId><version>${project.version}</version><classifier>plugin</classifier>
+      <scope>provided</scope>
+      <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
+    </dependency>
+    <dependency>
       <groupId>dev.arus</groupId><artifactId>arus-connector-jdbc</artifactId><version>${project.version}</version><classifier>plugin</classifier>
       <scope>provided</scope>
       <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
@@ -138,6 +143,20 @@
                 <argument>-jar</argument><argument>${project.build.directory}/arus.jar</argument>
                 <argument>plugin</argument><argument>install</argument>
                 <argument>${project.basedir}/../connectors/cdc-postgres/target/arus-connector-cdc-postgres-${project.version}-plugin.jar</argument>
+                <argument>--plugins</argument><argument>${project.build.directory}/plugins</argument>
+              </arguments>
+            </configuration>
+          </execution>
+          <execution>
+            <id>install-cdc-sqlserver</id>
+            <phase>package</phase>
+            <goals><goal>exec</goal></goals>
+            <configuration>
+              <executable>${java.home}/bin/java</executable>
+              <arguments>
+                <argument>-jar</argument><argument>${project.build.directory}/arus.jar</argument>
+                <argument>plugin</argument><argument>install</argument>
+                <argument>${project.basedir}/../connectors/cdc-sqlserver/target/arus-connector-cdc-sqlserver-${project.version}-plugin.jar</argument>
                 <argument>--plugins</argument><argument>${project.build.directory}/plugins</argument>
               </arguments>
             </configuration>

@@ -1,10 +1,10 @@
-# Tutorial: replikasi PostgreSQL dengan Arus
+# Tutorial: replikasi PostgreSQL dan SQL Server dengan Arus
 
 Tutorial ini mereplikasi dua tabel PostgreSQL ke database lain dengan CDC: snapshot awal, lalu setiap insert, update, dan delete. Setelah itu job dimatikan paksa dan dilanjutkan, kolom baru ditambahkan di sumber, target diganti MySQL, dan pipeline dipindah ke cluster Flink lalu di-upgrade tanpa kehilangan posisi.
 
 Semua perintah di sini sudah dijalankan terhadap database test kit (`testkit/docker-compose.yml`). Keluaran yang dikutip berasal dari run itu, dipotong seperlunya.
 
-> **Belum didukung:** SQL Server, baik sebagai source maupun sink. Saat ini source hanya `arus.cdc-postgres`, dan sink `arus.jdbc` menerima URL `jdbc:postgresql:` dan `jdbc:mysql:`.
+SQL Server, sebagai source (`arus.cdc-sqlserver`) maupun sebagai tujuan, dibahas di [bagian 9](#9-sql-server).
 
 ## Isi
 
@@ -16,11 +16,12 @@ Semua perintah di sini sudah dijalankan terhadap database test kit (`testkit/doc
 6. [Mati dan melanjutkan](#6-mati-dan-melanjutkan)
 7. [Kolom baru di sumber](#7-kolom-baru-di-sumber)
 8. [Target MySQL](#8-target-mysql)
-9. [Setelan di `arus.properties`](#9-setelan-di-arusproperties)
-10. [Di cluster Flink: deploy, upgrade, stop](#10-di-cluster-flink-deploy-upgrade-stop)
-11. [Membersihkan](#11-membersihkan)
-12. [Sebelum ke produksi](#12-sebelum-ke-produksi)
-13. [Masalah umum](#13-masalah-umum)
+9. [SQL Server](#9-sql-server)
+10. [Setelan di `arus.properties`](#10-setelan-di-arusproperties)
+11. [Di cluster Flink: deploy, upgrade, stop](#11-di-cluster-flink-deploy-upgrade-stop)
+12. [Membersihkan](#12-membersihkan)
+13. [Sebelum ke produksi](#13-sebelum-ke-produksi)
+14. [Masalah umum](#14-masalah-umum)
 
 ## 1. Persiapan
 
@@ -38,7 +39,7 @@ mkdir -p /tmp/arus-flink && chmod 777 /tmp/arus-flink
 docker compose -f testkit/docker-compose.yml --profile cluster up -d --wait
 ```
 
-Folder `/tmp/arus-flink` dipasang ke container Flink di path yang sama, dan dipakai di bagian 10. Container Flink berjalan sebagai user lain, karena itu folder ini perlu `chmod 777`.
+Folder `/tmp/arus-flink` dipasang ke container Flink di path yang sama, dan dipakai di bagian 11. Container Flink berjalan sebagai user lain, karena itu folder ini perlu `chmod 777`.
 
 Test kit menyediakan:
 
@@ -46,6 +47,7 @@ Test kit menyediakan:
 |---|---|---|
 | PostgreSQL 16 (`wal_level=logical`) | `127.0.0.1:55510` | `arus` / `arus` |
 | MySQL 8.4 | `127.0.0.1:55511` | `arus` / `arus`, root: `arus` |
+| SQL Server 2022 (profile `sqlserver`, bagian 9) | `127.0.0.1:55513` | `sa` / `Arus_sa_2026!` |
 | Flink 1.20 (REST) | `http://127.0.0.1:18081` | – |
 
 Plugin terpasang di `arus-cli/target/plugins`, di sebelah `arus.jar`. Supaya perintahnya pendek, buat fungsi shell dari root repo:
@@ -54,7 +56,7 @@ Plugin terpasang di `arus-cli/target/plugins`, di sebelah `arus.jar`. Supaya per
 arus() { java -jar /path/ke/arus/arus-cli/target/arus.jar "$@"; }
 ```
 
-Ganti `/path/ke/arus` dengan path repo ini. Pastikan kedua plugin terlihat:
+Ganti `/path/ke/arus` dengan path repo ini. Pastikan ketiga plugin terlihat:
 
 ```bash
 arus plugins
@@ -62,10 +64,11 @@ arus plugins
 
 ```
 arus.cdc-postgres@0.1.0  source  type cdc
+arus.cdc-sqlserver@0.1.0  source  type cdc
 arus.jdbc@0.1.0  sink  type jdbc
 ```
 
-Password tidak pernah ditulis di pipeline. Pipeline merujuknya dengan `${env:NAMA}`. Tutorial ini memakai `E2E_DB_PASSWORD`, karena variabel itu juga sudah diset di task manager test kit (bagian 10 menjelaskan alasannya).
+Password tidak pernah ditulis di pipeline. Pipeline merujuknya dengan `${env:NAMA}`. Tutorial ini memakai `E2E_DB_PASSWORD`, karena variabel itu juga sudah diset di task manager test kit (bagian 11 menjelaskan alasannya).
 
 ```bash
 export E2E_DB_PASSWORD=arus
@@ -193,7 +196,7 @@ Di database sungguhan, inilah yang biasanya perlu disiapkan admin database:
 - `wal_level = logical`, yang butuh restart PostgreSQL;
 - role dengan atribut `REPLICATION` dan hak `SELECT` atas tabelnya;
 - publication `arus_<slot>` yang sudah memuat tabelnya, atau role yang memiliki tabel itu supaya Arus bisa membuatnya;
-- `max_slot_wal_keep_size` yang terbatas, supaya slot pipeline yang mati tidak memenuhi disk (bagian 12).
+- `max_slot_wal_keep_size` yang terbatas, supaya slot pipeline yang mati tidak memenuhi disk (bagian 13).
 
 ## 5. Menjalankan replikasi
 
@@ -397,7 +400,283 @@ Kedua, terima kehilangannya secara eksplisit dengan node `schema_cast`, supaya k
 
 MySQL hanya mendukung `bulk_write: batch` (bawaan untuk MySQL). `copy` di MySQL ditolak `validate`.
 
-## 9. Setelan di `arus.properties`
+## 9. SQL Server
+
+SQL Server bisa menjadi sumber, lewat plugin `arus.cdc-sqlserver`, dan bisa menjadi tujuan, lewat sink `arus.jdbc` dengan URL `jdbc:sqlserver:`. Test kit menyalakannya dengan profile terpisah, karena image-nya besar (sekitar 2,2 GB) dan memakai lisensi Developer Edition dari Microsoft (`ACCEPT_EULA=Y` di `testkit/docker-compose.yml`):
+
+```bash
+docker compose -f testkit/docker-compose.yml --profile sqlserver up -d --wait
+```
+
+Login `arus` belum ada di server itu. Buat sebagai `sa`:
+
+```bash
+ms() { docker exec -i arus-testkit-sqlserver /opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P 'Arus_sa_2026!' -b "$@"; }
+```
+
+```bash
+ms -Q "CREATE LOGIN arus WITH PASSWORD = 'arus', CHECK_POLICY = OFF"
+```
+
+### 9.1 SQL Server sebagai sumber
+
+CDC SQL Server membaca change table yang diisi SQL Server Agent, bukan log transaksi secara langsung. Karena itu ada tiga syarat: Agent berjalan (test kit menyalakannya dengan `MSSQL_AGENT_ENABLED`), CDC aktif di database, dan setiap tabel punya *capture instance*. Ketiganya dikerjakan oleh pemilik database, bukan oleh Arus:
+
+```bash
+ms <<'SQL'
+CREATE DATABASE toko;
+GO
+USE toko;
+CREATE USER arus FOR LOGIN arus;
+ALTER ROLE db_owner ADD MEMBER arus;
+EXEC sys.sp_cdc_enable_db;
+CREATE TABLE dbo.pelanggan (id bigint PRIMARY KEY, nama nvarchar(100) NOT NULL, email nvarchar(200), kota nvarchar(50));
+CREATE TABLE dbo.pesanan (id bigint PRIMARY KEY, pelanggan_id bigint NOT NULL REFERENCES dbo.pelanggan(id),
+  total decimal(12,2) NOT NULL, status nvarchar(10) NOT NULL, dibuat datetimeoffset(6) NOT NULL DEFAULT SYSDATETIMEOFFSET());
+WITH n AS (SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) g FROM sys.all_columns a CROSS JOIN sys.all_columns b)
+INSERT INTO dbo.pelanggan SELECT g, CONCAT(N'Pelanggan ', g), CONCAT(N'p', g, N'@contoh.id'),
+  CHOOSE(1 + g % 3, N'Bandung', N'Jakarta', N'Surabaya') FROM n WHERE g <= 1000;
+WITH n AS (SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) g FROM sys.all_columns a CROSS JOIN sys.all_columns b)
+INSERT INTO dbo.pesanan (id, pelanggan_id, total, status) SELECT g, 1 + g % 1000, (g % 500) * 1000.50, N'baru' FROM n;
+EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'pelanggan', @role_name = NULL;
+EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'pesanan', @role_name = NULL;
+SQL
+```
+
+`db_owner` dipakai supaya tutorial pendek. Di produksi cukup `SELECT` pada tabel sumber dan skema `cdc`, ditambah `VIEW DATABASE STATE` supaya `probe` dan `monitor` bisa membaca `sys.dm_cdc_log_scan_sessions`. Bila capture instance dibuat dengan `@role_name`, user Arus harus anggota role itu. `probe` memeriksanya.
+
+Tujuannya database PostgreSQL `toko_dari_ms`:
+
+```bash
+docker exec -i arus-testkit-postgres psql -U arus -d arus -c "CREATE DATABASE toko_dari_ms"
+```
+
+```bash
+docker exec -i arus-testkit-postgres psql -U arus -d toko_dari_ms <<'SQL'
+CREATE TABLE public.pelanggan (id bigint PRIMARY KEY, nama varchar(100) NOT NULL, email varchar(200), kota varchar(50));
+CREATE TABLE public.pesanan (id bigint PRIMARY KEY, pelanggan_id bigint NOT NULL, total numeric(12,2) NOT NULL,
+  status varchar(10) NOT NULL, dibuat timestamptz(6) NOT NULL);
+SQL
+```
+
+`ms.yaml`:
+
+```yaml
+pipeline: toko-dari-sqlserver@1
+runtime: { parallelism: 1, checkpoint_interval: 10s }
+source:
+  id: source
+  type: cdc
+  connector: arus.cdc-sqlserver@0.1.0
+  hostname: 127.0.0.1
+  port: 55513
+  database: toko
+  username: arus
+  password: ${env:E2E_DB_PASSWORD}
+  encrypt: false                      # test kit tanpa TLS; di produksi biarkan bawaan (true)
+  tables: [dbo.pelanggan, dbo.pesanan]
+  operations: [snapshot, insert, update, delete]
+  snapshot: { mode: initial }
+sink:
+  id: sink
+  type: jdbc
+  connector: arus.jdbc@0.1.0
+  url: jdbc:postgresql://127.0.0.1:55510/toko_dari_ms
+  username: arus
+  password: ${env:E2E_DB_PASSWORD}
+  table_mapping: { dbo.pelanggan: public.pelanggan, dbo.pesanan: public.pesanan }
+  schema_change: evolve
+```
+
+Bedanya dengan source PostgreSQL:
+- **Tidak ada slot.** Posisi pipeline adalah LSN SQL Server di checkpoint. Tidak ada yang ditahan di sumber atas nama pipeline, jadi tidak ada yang perlu dihapus sesudahnya.
+- **`truncate` tidak ada di `operations`.** SQL Server menolak `TRUNCATE TABLE` pada tabel yang di-capture.
+- **Koneksi terenkripsi secara bawaan.** `encrypt: true` dan `trust_server_certificate: false` berarti sertifikat server diperiksa. `validate` memberi peringatan untuk `encrypt: false` maupun `trust_server_certificate: true`.
+
+```bash
+arus validate ms.yaml
+```
+
+```
+WARNING source.encrypt: false: the connection to SQL Server, password included, is not encrypted
+toko-dari-sqlserver@1: ok, 2 table(s): [dbo.pelanggan [id], dbo.pesanan [id]]
+```
+
+```bash
+arus probe ms.yaml
+```
+
+```
+OK    source connection: Microsoft SQL Server 16.00.4335
+OK    source cdc_database: CDC enabled for toko
+OK    source tables: dbo.pelanggan, dbo.pesanan
+OK    source capture_instances: every table is captured with all columns
+OK    source capture_job: last scan 2 s ago
+OK    source retention: 4320 min (3.0 days): a pipeline stopped longer than this loses changes and stops with SOURCE_LOST on restore
+OK    sink connection: PostgreSQL 16.14 (Debian 16.14-1.pgdg13+1)
+OK    sink spill table arus_spill: missing; created when the job is built
+OK    sink table public.pelanggan: writable
+OK    sink table public.pesanan: writable
+```
+
+`capture_job` gagal (FAIL) bila Agent tidak memindai log dalam 60 detik terakhir. Tanpa Agent, change table tidak terisi dan pipeline tidak menerima perubahan apa pun. `retention` adalah batas waktu pipeline boleh mati, dijelaskan di 9.3.
+
+```bash
+arus run ms.yaml --checkpoints chkms/
+```
+
+Snapshot 1000 pelanggan dan 5000 pesanan selesai dalam beberapa detik. Ubah sumber dari terminal lain:
+
+```bash
+ms -d toko -Q "UPDATE dbo.pesanan SET status = N'dibayar' WHERE id <= 10; DELETE FROM dbo.pesanan WHERE id = 5000;
+INSERT INTO dbo.pelanggan VALUES (1001, N'Siti Nurhaliza', N'siti@contoh.id', N'Medan')"
+```
+
+Perubahan tiba di tujuan beberapa detik kemudian. Jedanya adalah selang pemindaian Agent (`pollinginterval`, bawaan 5 detik) ditambah selang baca Arus. `monitor` melaporkan jeda itu:
+
+```bash
+arus monitor ms.yaml
+```
+
+```
+OK capture_lag: capture lag 5 s (last scan 5 s ago, latency 0 s), log_reuse_wait NOTHING {lag_seconds=5, scan_latency_seconds=0, seconds_since_scan=5}
+```
+
+Ambangnya diatur dengan `capture.warn_lag_s` (bawaan 60) dan `capture.critical_lag_s` (bawaan 600). Bila Agent berhenti, lag terus naik sampai WARN, lalu CRITICAL.
+
+### 9.2 Kolom baru di sumber SQL Server
+
+Capture instance hanya merekam kolom yang ada saat ia dibuat. `ALTER TABLE ... ADD` saja tidak membuat kolom baru ikut ke change table. Buat capture instance kedua untuk tabel itu:
+
+```bash
+ms -d toko <<'SQL'
+ALTER TABLE dbo.pelanggan ADD telepon nvarchar(20) NULL;
+EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'pelanggan', @role_name = NULL,
+  @capture_instance = N'dbo_pelanggan_v2';
+GO
+INSERT INTO dbo.pelanggan VALUES (1002, N'Budi', N'budi@contoh.id', N'Bogor', N'0812-1111');
+UPDATE dbo.pelanggan SET telepon = N'0813-2222' WHERE id = 1;
+SQL
+```
+
+Dengan `schema_change: evolve`, hasilnya sama dengan bagian 7:
+
+```
+arus: pipeline stopped: SCHEMA_EVOLVED dbo.pelanggan: new column(s) [telepon]
+arus: schema evolved: dbo.pelanggan [telepon]; added to the target: [telepon]
+arus: toko-dari-sqlserver@1 running as job d32ec7a6..., parallelism 1, restored from .../chk-6; checkpoints in chkms
+```
+
+Kedua baris itu sampai di tujuan beserta `telepon`. Sesudah pipeline membaca dari instance baru, instance lama bisa dihapus dengan `sys.sp_cdc_disable_table ... @capture_instance = N'dbo_pelanggan'`. SQL Server menyimpan paling banyak dua capture instance per tabel. Selama kolom baru belum punya instance, `probe` gagal di `capture_instances` dengan pesan `capture instance dbo_pelanggan does not capture [telepon]`.
+
+### 9.3 Batas waktu pipeline boleh mati
+
+Job cleanup CDC menghapus isi change table yang lebih tua dari `retention` (bawaan 4320 menit, 3 hari). Bila pipeline mati lebih lama dari itu, perubahan yang belum dibacanya ikut hilang. `run --restore` lalu menolak melanjutkan:
+
+```
+arus: pipeline stopped: SOURCE_LOST: the change tables may no longer hold all changes after the pipeline's position ...; possible gap; start without --restore for a new snapshot
+```
+
+Exit code-nya 4. Jalan keluarnya adalah snapshot baru: jalankan tanpa `--restore`, dengan folder checkpoint baru. Ini diuji di `SqlServerE2ETest` dengan retention 1 menit.
+
+Pemeriksaan ini sengaja konservatif. SQL Server tidak mencatat dari LSN mana change table *tabel ini* masih utuh, hanya batas bawah database. Pipeline yang tabelnya sepi lebih lama dari retention, sementara tabel lain di database yang sama terus berubah, bisa dihentikan dengan `SOURCE_LOST` walau tidak ada yang hilang. Bila retention perlu lebih panjang dari waktu pemeliharaan terlama:
+
+```sql
+EXEC sys.sp_cdc_change_job @job_type = N'cleanup', @retention = 10080;   -- 7 hari, dalam menit
+```
+
+Change table yang lebih panjang menghabiskan lebih banyak ruang di database sumber.
+
+### 9.4 SQL Server sebagai tujuan
+
+Sink `arus.jdbc` menulis ke SQL Server dengan `MERGE ... WITH (HOLDLOCK)`, satu pernyataan per baris dalam batch. Pipeline berikut membawa `toko` PostgreSQL dari bagian 2 ke database SQL Server `toko_replika`:
+
+```bash
+ms <<'SQL'
+CREATE DATABASE toko_replika;
+GO
+USE toko_replika;
+CREATE USER arus FOR LOGIN arus;
+ALTER ROLE db_owner ADD MEMBER arus;
+CREATE TABLE dbo.pelanggan (id bigint PRIMARY KEY, nama nvarchar(100) NOT NULL, email nvarchar(200), kota nvarchar(50));
+CREATE TABLE dbo.pesanan (id bigint PRIMARY KEY, pelanggan_id bigint NOT NULL, total decimal(12,2) NOT NULL,
+  status nvarchar(10) NOT NULL, dibuat datetime2(6) NOT NULL);
+SQL
+```
+
+`ke-ms.yaml`:
+
+```yaml
+pipeline: toko-ke-sqlserver@1
+runtime: { parallelism: 1, checkpoint_interval: 10s }
+source:
+  id: source
+  type: cdc
+  connector: arus.cdc-postgres@0.1.0
+  hostname: 127.0.0.1
+  port: 55510
+  database: toko
+  username: arus
+  password: ${env:E2E_DB_PASSWORD}
+  tables: [public.pelanggan, public.pesanan]
+  operations: [snapshot, insert, update, delete]
+  snapshot: { mode: initial }
+  slot: { name: arus_toko_ms }
+sink:
+  id: sink
+  type: jdbc
+  connector: arus.jdbc@0.1.0
+  url: jdbc:sqlserver://127.0.0.1:55513;databaseName=toko_replika;encrypt=false
+  username: arus
+  password: ${env:E2E_DB_PASSWORD}
+  table_mapping: { public.pelanggan: dbo.pelanggan, public.pesanan: dbo.pesanan }
+```
+
+```bash
+arus validate ke-ms.yaml
+```
+
+```
+ERROR sink.table_mapping.public.pelanggan: nama: STRING does not fit nvarchar (STRING(50)) without losing information; use schema_cast to accept the loss
+ERROR sink.table_mapping.public.pelanggan: email: STRING does not fit nvarchar (STRING(100)) without losing information; use schema_cast to accept the loss
+ERROR sink.table_mapping.public.pelanggan: kota: STRING does not fit nvarchar (STRING(25)) without losing information; use schema_cast to accept the loss
+ERROR sink.table_mapping.public.pesanan: status: STRING(10) does not fit nvarchar (STRING(5)) without losing information; use schema_cast to accept the loss
+ERROR sink.table_mapping.public.pesanan: dibuat: TIMESTAMP_LTZ(6) does not fit datetime2 (TIMESTAMP(6)) without losing information; use schema_cast to accept the loss
+```
+
+Dua hal yang mengejutkan di sini:
+- **`nvarchar(n)` dihitung sebagai n/2 karakter.** `n` adalah jumlah unit UTF-16. Karakter di luar BMP (emoji, sebagian aksara CJK) memakai dua unit, jadi yang pasti muat hanya n/2 karakter. `status varchar(10)` PostgreSQL butuh `nvarchar(20)`. `varchar` SQL Server hanya diterima dengan collation UTF-8 (`..._UTF8`), dan panjangnya dihitung n/4. Collation lain tidak bisa menyimpan semua karakter Unicode.
+- **`datetime2` tidak punya zona waktu.** `timestamptz` masuk ke `datetimeoffset`.
+
+Dengan tipe yang muat, `validate` dan `probe` lolos, lalu `run` menyalin 1000 pelanggan dan 5000 pesanan:
+
+```bash
+ms -d toko_replika <<'SQL'
+DROP TABLE dbo.pelanggan, dbo.pesanan;
+CREATE TABLE dbo.pelanggan (id bigint PRIMARY KEY, nama nvarchar(max) NOT NULL, email nvarchar(max), kota nvarchar(max));
+CREATE TABLE dbo.pesanan (id bigint PRIMARY KEY, pelanggan_id bigint NOT NULL, total decimal(12,2) NOT NULL,
+  status nvarchar(20) NOT NULL, dibuat datetimeoffset(6) NOT NULL);
+SQL
+```
+
+Yang berlaku di tujuan SQL Server:
+- `bulk_write: copy` hanya untuk PostgreSQL. Tujuan SQL Server menulis dengan `batch`, bawaannya untuk URL `jdbc:sqlserver:`.
+- `foreign_keys: ignore` ditolak `validate`. SQL Server tidak punya setelan per sesi untuk mematikan pemeriksaan foreign key, dan `ALTER TABLE ... NOCHECK CONSTRAINT` mematikannya untuk semua sesi. Bila tujuan punya foreign key, pakai `write_mode: ordered`.
+- Tabel `arus_commits` (untuk `write_mode: ordered`) dan `arus_spill` dibuat di skema bawaan user (`dbo`). `probe` memeriksa hak `CREATE TABLE`-nya.
+- `schema_change: evolve` menambah kolom dengan `ALTER TABLE ... ADD`, memakai tipe yang muat: `STRING(n)` menjadi `nvarchar(2n)`, `TIMESTAMP_LTZ` menjadi `datetimeoffset`, dan `JSON` menjadi `nvarchar(max)`.
+- Jangan menaruh password di URL (`password=...`). URL tidak diperlakukan sebagai secret, jadi pakai kunci `password` dengan `${env:...}`.
+
+Membersihkan:
+
+```bash
+ms -Q "DROP DATABASE toko; DROP DATABASE toko_replika"
+```
+
+```bash
+docker exec -i arus-testkit-postgres psql -U arus -d toko -c "SELECT pg_drop_replication_slot('arus_toko_ms')"
+```
+
+## 10. Setelan di `arus.properties`
 
 Opsi yang selalu sama tidak perlu diulang di setiap perintah. Taruh di `arus.properties` di folder kerja, atau tunjuk file lain dengan `--config FILE` atau `ARUS_CONFIG`:
 
@@ -419,7 +698,7 @@ Urutan prioritasnya:
 
 Kunci yang salah ketik adalah galat, dengan saran kunci terdekat. Rinciannya ada di spesifikasi §5.7.
 
-## 10. Di cluster Flink: deploy, upgrade, stop
+## 11. Di cluster Flink: deploy, upgrade, stop
 
 `run` cocok untuk mencoba dan untuk satu mesin. Di cluster Flink, `deploy` mengirim job ke cluster dan CLI langsung selesai. Ada dua aturan yang perlu diperhatikan.
 
@@ -441,7 +720,7 @@ Pipeline dari bagian 7 bisa dilanjutkan di cluster dari checkpoint lokal terakhi
 cp -r "$(ls -d chk/*/chk-* | sort -V | tail -1)" /tmp/arus-flink/toko/lokal && chmod -R 777 /tmp/arus-flink/toko/lokal
 ```
 
-`ls | sort -V` memilih checkpoint dengan nomor terbesar dari job terakhir. Bila ada beberapa folder job, pastikan yang terpilih memang milik run terakhir. Lalu naikkan versi menjadi `toko-replika@3` dan deploy. Dengan `arus.properties` dari bagian 9, `--flink` dan `--checkpoints` tidak perlu ditulis:
+`ls | sort -V` memilih checkpoint dengan nomor terbesar dari job terakhir. Bila ada beberapa folder job, pastikan yang terpilih memang milik run terakhir. Lalu naikkan versi menjadi `toko-replika@3` dan deploy. Dengan `arus.properties` dari bagian 10, `--flink` dan `--checkpoints` tidak perlu ditulis:
 
 ```bash
 arus deploy pipeline.yaml --restore /tmp/arus-flink/toko/lokal
@@ -517,7 +796,7 @@ Di cluster, tidak ada yang mengawasi job selain Flink. Dua akibatnya:
 - `schema_change: evolve` menghentikan job seperti `fail`, karena tidak ada `run` yang menambahkan kolomnya;
 - monitor slot hanya berjalan lewat `arus monitor`. Jadwalkan perintah itu, misalnya di cron.
 
-## 11. Membersihkan
+## 12. Membersihkan
 
 Slot dan publication tidak pernah dihapus otomatis, karena menghapusnya berarti posisi pipeline hilang. **Slot yang ditinggalkan menahan WAL sampai disk database penuh.** Untuk pipeline yang sudah tidak dipakai:
 
@@ -527,7 +806,7 @@ docker exec -i arus-testkit-postgres psql -U arus -d toko -c "SELECT pg_drop_rep
 
 Lakukan hal yang sama untuk `arus_toko_mysql`. Sesudahnya `arus monitor pipeline.yaml` melaporkan `ABSENT slot_lag: slot arus_toko does not exist`. Pipeline dengan nama slot yang sama akan mulai dari snapshot baru.
 
-## 12. Sebelum ke produksi
+## 13. Sebelum ke produksi
 
 - **Batasi WAL yang ditahan slot.** Set `max_slot_wal_keep_size` di database sumber, dan pasang ambang `slot.warn_lag_mb` / `critical_lag_mb` yang dipantau dengan `arus monitor`. Slot yang melewati batas dinyatakan hilang: pipeline berhenti dengan `SOURCE_LOST` (exit code 4) dan perlu snapshot ulang, bukan diam-diam melanjutkan dengan celah data.
 - **`TRUNCATE` di sumber.** Tutorial ini tidak mendengar `truncate`, jadi `TRUNCATE` di sumber dibuang di source (hanya dihitung di metrik `cdc_skipped_total`) dan tujuan tetap berisi. Tambahkan `truncate` ke `operations`: dengan bawaan `on_truncate: fail` pipeline berhenti dengan `TRUNCATED` (exit code 5), dengan `delete` baris tujuan ikut dihapus (butuh parallelism sink 1).
@@ -547,7 +826,7 @@ Exit code CLI:
 | 5 | `TRUNCATED` |
 | 10, 11 | `monitor`: WARN, CRITICAL |
 
-## 13. Masalah umum
+## 14. Masalah umum
 
 | Gejala | Penyebab | Jalan keluar |
 |---|---|---|
@@ -556,7 +835,7 @@ Exit code CLI:
 | `column X is missing in T` | tabel tujuan belum mengikuti sumber | tambahkan kolomnya di tujuan, atau `schema_change: evolve` |
 | `... does not fit ... without losing information` | tipe tujuan lebih sempit | perlebar tipe tujuan, atau `schema_cast` |
 | `target table T does not exist` | Arus tidak membuat tabel tujuan | buat tabelnya |
-| job cluster `RESTARTING`, `Secrets.resolve` di exception | secret tidak ada di task manager | lihat bagian 10 |
+| job cluster `RESTARTING`, `Secrets.resolve` di exception | secret tidak ada di task manager | lihat bagian 11 |
 | `Cannot find checkpoint or savepoint file/directory` saat deploy | path restore hanya ada di mesin lokal | taruh di storage yang terlihat oleh cluster |
 | `mkdir: Permission denied` di `/tmp/arus-flink/...` | folder dibuat container Flink (user lain) | buat foldernya sendiri dulu dan `chmod 777` |
 | peringatan `slot.drop.on.stop = true` di log | dari pembaca snapshot internal Flink CDC | slot pipeline tetap ada sesudah job mati; `arus monitor` menunjukkannya |

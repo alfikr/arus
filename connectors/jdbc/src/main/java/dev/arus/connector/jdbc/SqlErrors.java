@@ -36,6 +36,12 @@ final class SqlErrors {
             case 1406: return "value_too_long";
             case 1264: return "numeric_value_out_of_range";
             case 1452: return "foreign_key_violation";
+            // SQL Server (SQLState 23000 and others); none of these numbers is a MySQL code
+            case 515: return "not_null_violation";
+            case 2601, 2627: return "unique_violation";
+            case 547: return "integrity_violation";   // foreign key or check constraint, the message tells which
+            case 2628, 8152: return "value_too_long";
+            case 8115: return "numeric_value_out_of_range";
             default: break;
         }
         return switch (state) {

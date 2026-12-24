@@ -5,7 +5,6 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import org.apache.flink.cdc.connectors.base.relational.connection.JdbcConnectionPools;
 import org.apache.flink.cdc.connectors.postgres.source.PostgresConnectionPoolFactory;
-import org.apache.flink.util.UserCodeClassLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -33,10 +32,17 @@ final class JobRelease {
 
     private JobRelease() {}
 
-    /** Releases everything once Flink releases the job's classloader in this process. */
-    static void onRelease(UserCodeClassLoader loader) {
-        loader.registerReleaseHookIfAbsent(HOOK, JobRelease::release);
+    /** For {@link dev.arus.connector.cdc.common.MeteredSource}. */
+    static final class Resources implements dev.arus.connector.cdc.common.JobResources {
+        private static final long serialVersionUID = 1L;
+
+        @Override public String hook() { return HOOK; }
+
+        @Override public void ensureDriver() throws SQLException { JobRelease.ensureDriver(); }
+
+        @Override public void release() { JobRelease.release(); }
     }
+
 
     /** Debezium finds this plugin's driver through DriverManager: registers it again if a release took it out. */
     static void ensureDriver() throws SQLException {

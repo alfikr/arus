@@ -17,8 +17,8 @@ record CommitMarks(String table, String create, String select, String insert, St
     static CommitMarks of(Dialect d, String table) {
         String t = d.table(table);
         return new CommitMarks(table,
-                "CREATE TABLE IF NOT EXISTS " + t + " (" + d.quote("id") + " varchar(36) NOT NULL PRIMARY KEY, "
-                        + d.quote("committed_at") + " bigint NOT NULL)",
+                d.createIfAbsent(table, d.quote("id") + " varchar(36) NOT NULL PRIMARY KEY, "
+                        + d.quote("committed_at") + " bigint NOT NULL"),
                 "SELECT 1 FROM " + t + " WHERE " + d.quote("id") + " = ?",
                 "INSERT INTO " + t + " (" + d.quote("id") + ", " + d.quote("committed_at") + ") VALUES (?, ?)",
                 "DELETE FROM " + t + " WHERE " + d.quote("committed_at") + " < ?");

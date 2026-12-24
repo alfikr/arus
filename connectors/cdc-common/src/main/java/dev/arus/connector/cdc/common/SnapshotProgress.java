@@ -1,4 +1,4 @@
-package dev.arus.connector.cdc.postgres;
+package dev.arus.connector.cdc.common;
 
 import io.debezium.relational.TableId;
 import java.util.ArrayList;
@@ -21,24 +21,24 @@ import org.apache.flink.cdc.connectors.base.source.meta.split.SchemalessSnapshot
  * those chunks are committed at the target (the sink commits on checkpoint completion). The number of chunks is
  * known only once the table is split; Flink CDC splits tables with an evenly distributed numeric key at once, others
  * one chunk at a time while the snapshot runs. Until then the total is estimated from the table's row estimate
- * ({@code pg_class.reltuples}) and the chunk size, and is at least one above the chunks known, so a table being split
+ * (PostgreSQL: {@code pg_class.reltuples}) and the chunk size, and is at least one above the chunks known, so a table being split
  * stays below 100%.
  */
-record SnapshotProgress(boolean done, List<Table> tables) {
+public record SnapshotProgress(boolean done, List<Table> tables) {
     /** {@code total} is estimated while {@code split} is false. */
-    record Table(String name, long finished, long known, long total, boolean split) {
-        double percent() { return total == 0 ? 100.0 : 100.0 * finished / total; }
+    public record Table(String name, long finished, long known, long total, boolean split) {
+        public double percent() { return total == 0 ? 100.0 : 100.0 * finished / total; }
     }
 
     private static final Set<AssignerStatus> SNAPSHOT_FINISHED = Set.of(AssignerStatus.INITIAL_ASSIGNING_FINISHED,
             AssignerStatus.NEWLY_ADDED_ASSIGNING_SNAPSHOT_FINISHED, AssignerStatus.NEWLY_ADDED_ASSIGNING_FINISHED);
 
-    long finished() { return tables.stream().mapToLong(Table::finished).sum(); }
+    public long finished() { return tables.stream().mapToLong(Table::finished).sum(); }
 
-    long total() { return tables.stream().mapToLong(Table::total).sum(); }
+    public long total() { return tables.stream().mapToLong(Table::total).sum(); }
 
     /** 100 only when done; a snapshot whose last chunks are read but not yet confirmed shows 99.9. */
-    double percent() {
+    public double percent() {
         if (done) return 100.0;
         long total = total();
         double p = total == 0 ? 0 : 100.0 * finished() / total;
@@ -50,7 +50,7 @@ record SnapshotProgress(boolean done, List<Table> tables) {
      * @param estimates   estimated rows per table; absent or negative when unknown
      * @param chunkSize   rows per chunk
      */
-    static SnapshotProgress of(Object state, List<String> tables, Map<String, Long> estimates, int chunkSize) {
+    public static SnapshotProgress of(Object state, List<String> tables, Map<String, Long> estimates, int chunkSize) {
         if (state instanceof StreamPendingSplitsState) return finished(tables);
         SnapshotPendingSplitsState s = state instanceof HybridPendingSplitsState h ? h.getSnapshotPendingSplits()
                 : state instanceof SnapshotPendingSplitsState sp ? sp : null;
@@ -96,5 +96,5 @@ record SnapshotProgress(boolean done, List<Table> tables) {
         return counts.computeIfAbsent(name(id), k -> new long[2]);
     }
 
-    static String name(TableId id) { return id.schema() + "." + id.table(); }
+    public static String name(TableId id) { return id.schema() + "." + id.table(); }
 }

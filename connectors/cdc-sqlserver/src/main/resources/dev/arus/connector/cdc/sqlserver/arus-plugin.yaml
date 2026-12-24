@@ -1,0 +1,45 @@
+id: arus.cdc-sqlserver
+version: 0.1.0
+kind: source
+node_type: cdc
+spi: ">=0.1 <1.0"
+flink: ">=1.20 <2.0"
+config_schema:                                 # spec §5.7; checked by the compiler, unknown keys are errors
+  required: [hostname, database, username, tables]
+  additionalProperties: false
+  properties:
+    hostname: { type: string }
+    port: { type: integer, minimum: 1 }
+    database: { type: string }
+    username: { type: string }
+    password: { type: string, x-arus-secret: true }
+    encrypt: { type: boolean }
+    trust_server_certificate: { type: boolean }
+    tables: { type: array, items: { type: string } }
+    operations: { type: array, items: { type: string } }
+    snapshot:
+      type: object
+      additionalProperties: false
+      properties:
+        mode: { type: string }
+    capture:
+      type: object
+      additionalProperties: false
+      properties:
+        warn_lag_s: { type: integer, minimum: 0 }
+        critical_lag_s: { type: integer, minimum: 0 }
+    chunk_size: { type: integer, minimum: 1 }
+capabilities:
+  boundedness: unbounded
+  resume: checkpointed
+  ordering: { scope: global, key: null }      # one reader: the change tables in commit order
+  parallelism: { max: 1 }
+  record_id: field                            # table + primary key: an update is the same record (spec §5.6)
+  event_time: { configurable: false }
+  operations: [snapshot, insert, update, delete]
+  snapshot: { order: none, end_marker: false }
+  max_record_bytes: 1048576
+  schema_change: detect                       # compares each event's schema with the port schema (spec §5.8)
+monitors: [capture_lag]                          # outside the job: the capture job's lag (CDC change tables)
+resources: [cdc_change_tables]
+state_version: 1

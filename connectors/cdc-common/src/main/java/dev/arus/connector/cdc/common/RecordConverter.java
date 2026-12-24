@@ -1,4 +1,4 @@
-package dev.arus.connector.cdc.postgres;
+package dev.arus.connector.cdc.common;
 
 import dev.arus.spi.ArusRecord;
 import dev.arus.spi.ArusRecordTypeInfo;
@@ -38,14 +38,15 @@ import org.apache.kafka.connect.source.SourceRecord;
  *
  * Schema changes (spec §5.8) show here first: each event carries the table schema it was written with, which is
  * compared with the port schema read from the catalog when the job was built.
- * - A port column the event lacks was dropped or renamed, unless the event is older than the build (its LSN is
- *   below {@code buildLsn}): a replay after restore reads events from before a column was added. Those get NULL.
+ * - A port column the event lacks was dropped or renamed, unless the event is older than the build (its position
+ *   is below {@code buildPosition}): a replay after restore reads events from before a column was added. Those get
+ *   NULL.
  * - A column the port lacks is new; {@link SchemaChange} decides. Events older than the build may still hold a
  *   column dropped since; they are read without it.
  * - A port column whose type no longer fits changed type.
  * Anything the pipeline cannot follow throws {@link PipelineStop}, which Flink does not restart.
  */
-final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord> {
+public final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord> {
     private static final long serialVersionUID = 1L;
     private static final String[] OP_NAMES = {"snapshot", "insert", "update", "delete", "truncate"};
 
@@ -53,24 +54,32 @@ final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord>
     private final Set<ArusRecord.Op> listen;
     private final String connector;
     private final SchemaChange onChange;
-    /** WAL position when the job was built, after the catalog was read; -1 when unknown. */
-    private final long buildLsn;
+    private final Positions positions;
+    /** Source position when the job was built, after the catalog was read; null when unknown. */
+    private final String buildPosition;
     private transient Map<String, int[]> pkIndex;
     private transient Map<org.apache.kafka.connect.data.Schema, Diff> diffs;
     private transient Set<String> droppedSeen;
     private transient Counter[] skipped, records;
     private transient Counter droppedColumns;
 
-    RecordConverter(Schema schema, Set<ArusRecord.Op> listen, String connector, SchemaChange onChange, long buildLsn) {
+    /**
+     * @param positions     reads an event's position from its {@code source} block
+     * @param buildPosition the position when the job was built, as {@code positions} writes it; null when unknown,
+     *                      and then no event counts as older
+     */
+    public RecordConverter(Schema schema, Set<ArusRecord.Op> listen, String connector, SchemaChange onChange,
+                           Positions positions, String buildPosition) {
         this.schema = schema;
         this.listen = listen;
         this.connector = connector;
         this.onChange = onChange;
-        this.buildLsn = buildLsn;
+        this.positions = positions;
+        this.buildPosition = buildPosition;
     }
 
     /** Called by {@link MeteredSource} on the task, before the reader starts. */
-    void open(MetricGroup metrics) {
+    public void open(MetricGroup metrics) {
         skipped = new Counter[OP_NAMES.length];
         records = new Counter[OP_NAMES.length];
         for (int i = 0; i < OP_NAMES.length; i++) {
@@ -108,24 +117,24 @@ final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord>
         if (t == null) return;
         if (op == ArusRecord.Op.TRUNCATE) {
             // no row: values all NULL, the table as record id (truncate.handling.mode include)
-            Long lsn = source.getInt64("lsn"), ts = source.getInt64("ts_ms");
+            Long ts = source.getInt64("ts_ms");
             if (records != null) records[opIndex(op)].inc();
             out.collect(new ArusRecord(table, op, new Object[t.fields().size()], null, table, ArusRecord.NO_TIME,
-                    lsn == null ? null : String.format("%016X", lsn), ts == null ? ArusRecord.NO_TIME : ts, false));
+                    positions.of(source), ts == null ? ArusRecord.NO_TIME : ts, false));
             return;
         }
         Struct after = value.getStruct("after"), before = value.getStruct("before");
         Struct main = op == ArusRecord.Op.DELETE ? before : after;
-        Long lsn = source.getInt64("lsn");
+        String position = positions.of(source);
         Diff d = main == null ? null : diff(t, main.schema());
-        if (d != null) check(t, d, op != ArusRecord.Op.READ && lsn != null && lsn < buildLsn);
+        if (d != null) check(t, d, op != ArusRecord.Op.READ && position != null && buildPosition != null
+                && position.compareTo(buildPosition) < 0);
         Object[] row = toRow(t, d, main);
         Object[] prior = op == ArusRecord.Op.DELETE || before == null ? null : toRow(t, diff(t, before.schema()), before);
         Long ts = source.getInt64("ts_ms");
         if (records != null) records[opIndex(op)].inc();
         out.collect(new ArusRecord(table, op, row, prior, recordId(t, row), ArusRecord.NO_TIME,
-                lsn == null ? null : String.format("%016X", lsn), ts == null ? ArusRecord.NO_TIME : ts,
-                op == ArusRecord.Op.READ));
+                position, ts == null ? ArusRecord.NO_TIME : ts, op == ArusRecord.Op.READ));
     }
 
     private Diff diff(Schema.Table t, org.apache.kafka.connect.data.Schema s) {
@@ -211,7 +220,7 @@ final class RecordConverter implements DebeziumDeserializationSchema<ArusRecord>
         return row;
     }
 
-    static Object convert(Object v, String connectName, Schema.Field f) {
+    public static Object convert(Object v, String connectName, Schema.Field f) {
         if (v == null) return null;
         LogicalType t = f.type();
         ColumnTypes.Name n = ColumnTypes.name(connectName);   // not a string switch: see ColumnTypes.Name

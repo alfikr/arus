@@ -384,6 +384,28 @@ Temuan:
    - `LoadE2ETest` ukuran bawaan sempat gagal di suite yang sama, bukan karena perbaikan ini: sesudah temuan 19, 60.000 baris terbaca habis sebelum checkpoint pertama, sehingga kill di tengah snapshot tidak pernah terjadi dan uji menunggu sampai batas waktu. Kini bawaannya 200.000 baris dengan checkpoint 2 detik (kill jatuh di 65.000–73.000 baris, tiga run), dan uji langsung gagal dengan pesan jelas bila snapshot selesai sebelum kill.
    - Catatan: G1 baru meng-unload kelas saat metaspace mendekati ambangnya. Metrik `Status.JVM.Memory.Metaspace.Used` dari REST tetap naik dari job ke job meski tidak ada kebocoran; yang menentukan adalah jumlah classloader sesudah GC.
 
+21. **SQL Server sebagai source dan sink.** Plugin baru `arus.cdc-sqlserver` (Flink CDC `SqlServerIncrementalSource`, Debezium 1.9) dan dialek `SQLSERVER` di `arus.jdbc`. Kelas yang sama-sama dipakai kedua source CDC (`RecordConverter`, `MeteredSource`, `SnapshotTracker`, `SnapshotProgress`, `ColumnTypes`) dipindah ke modul `connectors/cdc-common`. Modul itu di-shade ke dalam setiap plugin di bawah prefix plugin masing-masing. Posisi event kini lewat antarmuka `Positions`: LSN WAL di PostgreSQL, serta `commit_lsn` + `change_lsn` + `event_serial_no` di SQL Server.
+   - Source:
+     - `probe` memeriksa CDC aktif di database, setiap tabel punya capture instance yang merekam semua kolomnya dan bisa dibaca user (gating role), Agent memindai log dalam 60 detik terakhir, serta retention job cleanup.
+     - Monitor `capture_lag` membaca `sys.dm_cdc_log_scan_sessions`. Sesi pindai kosong juga tercatat, jadi `seconds_since_scan` naik hanya bila Agent berhenti.
+     - `truncate` ditolak `validate`, karena SQL Server menolak `TRUNCATE TABLE` pada tabel yang di-capture.
+     - Koneksi terenkripsi secara bawaan, dan sertifikat diperiksa.
+   - Celah karena cleanup:
+     - Job cleanup menghapus change row dan `cdc.lsn_time_mapping` di bawah low watermark. Restore dengan posisi di bawah `MIN(start_lsn)` mapping itu, atau dengan mapping kosong, berhenti dengan `SOURCE_LOST` (`CheckingDialect`, sebelum stream split dibaca).
+     - Aturan ini konservatif. Batas bawah itu milik database, bukan milik tabel, jadi pipeline yang tabelnya sepi lebih lama dari retention bisa dihentikan walau tidak ada yang hilang.
+     - Defect filter snapshot milik PostgreSQL tidak berlaku di sini, karena posisi SQL Server adalah LSN commit.
+   - Sink:
+     - Upsert memakai `MERGE ... WITH (HOLDLOCK)`. `createIfAbsent`, `LIMIT`, `ADD COLUMN`, tipe biner, dan skema bawaan kini menjadi hook dialek.
+     - Panjang `nvarchar(n)` dihitung n/2 karakter, dan `varchar` hanya diterima dengan collation UTF-8 (n/4). `datetime` dibaca sebagai TIMESTAMP(2), karena presisinya 1/300 detik.
+     - `foreign_keys: ignore` ditolak, karena SQL Server tidak punya setelan per sesi untuk itu. `bulk_write: copy` hanya untuk PostgreSQL.
+     - Kode galat vendor dipetakan: 515, 547, 2601/2627, 2628/8152, 8115.
+   - Test kit: service `sqlserver` (SQL Server 2022 Developer, `--profile sqlserver`, port 55513, Agent menyala).
+   - `SqlServerE2ETest`, tiga uji, hijau:
+     - SQL Server → PostgreSQL: 20.000 order dan 40.000 item. Pipeline di-kill -9 sesudah checkpoint pertama, lalu di-restore sementara workload terus insert, update ganda dalam satu transaksi, dan delete. Hasilnya sama persis sesudah sekitar 1.150 transaksi, dengan `probe` dan `monitor` exit 0.
+     - PostgreSQL → SQL Server dengan `write_mode: ordered` dan `max_buffered_rows: 300` (spill), termasuk key yang dihapus lalu dimasukkan lagi dalam satu transaksi. `validate` menolak target yang memotong decimal, nvarchar, offset waktu, dan varchar non-UTF-8, serta `foreign_keys: ignore`.
+     - Restore sesudah cleanup dengan retention 1 menit berhenti dengan exit 4.
+   - Kolom baru di source SQL Server butuh capture instance baru. Dengan `schema_change: evolve`, pipeline berhenti dengan `SCHEMA_EVOLVED`, menambah kolom di tujuan, lalu melanjutkan (dijalankan di tutorial bagian 9.2).
+
 ## Struktur repo
 
 ```
@@ -391,7 +413,7 @@ arus-spi/        kontrak plugin (Java)
 arus-runtime/    operator Flink milik engine (protect, onnx_infer, dispatch, merge)
 arus-compiler/   definisi pipeline → job graph
 arus-cli/        validate, run, deploy
-connectors/      cdc-postgres, jdbc, kafka, …
+connectors/      cdc-common, cdc-postgres, cdc-sqlserver, jdbc, kafka, …
 testkit/         uji end-to-end dan uji kesesuaian plugin
 spike/           kode spike, tidak dipakai engine
 ```

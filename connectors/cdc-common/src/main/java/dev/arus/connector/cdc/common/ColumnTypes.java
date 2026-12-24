@@ -1,4 +1,4 @@
-package dev.arus.connector.cdc.postgres;
+package dev.arus.connector.cdc.common;
 
 import dev.arus.spi.LogicalType;
 import dev.arus.spi.LogicalType.Kind;
@@ -10,10 +10,10 @@ import java.util.Map;
  * gives them ({@code connect.decimal.precision}, and {@code __debezium.source.column.length} with
  * {@code column.propagate.source.type}); when it does not, they are assumed to be the port's.
  */
-final class ColumnTypes {
+public final class ColumnTypes {
     private ColumnTypes() {}
 
-    static final String LENGTH = "__debezium.source.column.length";
+    public static final String LENGTH = "__debezium.source.column.length";
 
     /**
      * Connect schema names this plugin reads. Never {@code switch} on such names: the build relocates Debezium and
@@ -21,7 +21,7 @@ final class ColumnTypes {
      * hash codes that javac computed from the original names, so no case would ever match. A map's keys are literals
      * and are relocated like the names.
      */
-    enum Name { NONE, DATE, TIME, MICRO_TIME, NANO_TIME, TIMESTAMP, MICRO_TIMESTAMP, NANO_TIMESTAMP, DECIMAL,
+    public enum Name { NONE, DATE, TIME, MICRO_TIME, NANO_TIME, TIMESTAMP, MICRO_TIMESTAMP, NANO_TIMESTAMP, DECIMAL,
         ZONED_TIMESTAMP, JSON, UUID, OTHER }
 
     private static final Map<String, Name> NAMES = Map.ofEntries(
@@ -41,12 +41,12 @@ final class ColumnTypes {
             Map.entry("io.debezium.data.Json", Name.JSON),
             Map.entry("io.debezium.data.Uuid", Name.UUID));
 
-    static Name name(String connectName) {
+    public static Name name(String connectName) {
         return NAMES.getOrDefault(connectName == null ? "" : connectName, Name.OTHER);
     }
 
     /** null when the column schema is not one this plugin reads. */
-    static LogicalType of(org.apache.kafka.connect.data.Schema s, LogicalType port) {
+    public static LogicalType of(org.apache.kafka.connect.data.Schema s, LogicalType port) {
         Name n = name(s.name());
         Map<String, String> params = s.parameters() == null ? Map.of() : s.parameters();
         return switch (s.type()) {
@@ -102,7 +102,7 @@ final class ColumnTypes {
      * Whether values of the column schema fit the port type. Debezium groups fractional seconds into classes
      * (millis for 0–3 digits, micros for 4–6), so a temporal fits when its class is not above the port's.
      */
-    static boolean fits(org.apache.kafka.connect.data.Schema s, LogicalType port) {
+    public static boolean fits(org.apache.kafka.connect.data.Schema s, LogicalType port) {
         LogicalType t = of(s, port);
         if (t == null) return false;
         if (t.kind() == port.kind()) {

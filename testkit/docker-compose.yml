@@ -41,6 +41,24 @@ services:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-parus"]
       interval: 2s
       retries: 60
+  # SQL Server 2022 Developer Edition, as CDC source and as JDBC target (profile sqlserver: it needs 2 GB of memory).
+  # SQL Server Agent runs the CDC capture jobs. The sa password must meet the policy; the tests create login arus/arus
+  # with CHECK_POLICY = OFF, like the other databases.
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: arus-testkit-sqlserver
+    profiles: [sqlserver]
+    ports: ["127.0.0.1:55513:1433"]
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: Arus_sa_2026!
+      MSSQL_AGENT_ENABLED: "true"
+      MSSQL_MEMORY_LIMIT_MB: "2048"
+    healthcheck:
+      test: ["CMD", "/opt/mssql-tools18/bin/sqlcmd", "-C", "-S", "127.0.0.1", "-U", "sa", "-P", "Arus_sa_2026!", "-Q", "SELECT 1"]
+      interval: 3s
+      retries: 60
   # A Flink cluster for arus deploy (profile cluster). Host networking: the jobs reach the databases at the same
   # addresses as the CLI, and checkpoints go to /tmp/arus-flink, mounted at the same path, so both sides see them.
   flink-jobmanager:
