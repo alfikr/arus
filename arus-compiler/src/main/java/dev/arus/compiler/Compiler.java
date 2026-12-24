@@ -100,6 +100,14 @@ public final class Compiler {
          * Runs {@code probe} of the source and the sink (spec §5.7), keyed by node id. Needs only the connectors and
          * their configs, so it also works for a pipeline that does not compile, e.g. because a target table is missing.
          */
+        /**
+         * Whether both connectors are installed and their configs passed the schema check: only then do
+         * {@link #probe()} and {@link #monitors()} check anything. When false, {@link #problems()} says why.
+         */
+        public boolean connectorsResolved() {
+            return source != null && sink != null && sourceConfig != null && sinkConfig != null;
+        }
+
         public Map<String, ProbeResult> probe() {
             Map<String, ProbeResult> r = new java.util.LinkedHashMap<>();
             if (source != null && sourceConfig != null) r.put(def.source().id(), source.plugin().probe(sourceConfig));

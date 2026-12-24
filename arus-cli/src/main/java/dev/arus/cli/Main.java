@@ -36,7 +36,10 @@ import org.apache.flink.util.SerializedThrowable;
  * arus keygen                  key secret for protect.key (spec §5.10), on stdout
  * </pre>
  * Exit codes: 0 ok, 1 invalid pipeline or failed job, 2 usage, 3 SCHEMA_CHANGED, 4 SOURCE_LOST, 5 TRUNCATED; {@code monitor}
- * also 10 for WARN and 11 for CRITICAL.
+ * also 10 for WARN and 11 for CRITICAL. {@code probe} ends with 1 when a check fails or the pipeline has an error,
+ * e.g. a connector that is not installed or an unknown key. {@code monitor} ends with 1 when it could not check: a
+ * connector that is not installed, an error in the source's config, or a check that failed, e.g. an unreachable
+ * database.
  *
  * {@code run} also stands in for the control plane (M4) where the spec puts work outside the job: it runs the
  * source's monitors every {@code --monitor-interval} seconds and stops the pipeline with SOURCE_LOST when a monitor
@@ -200,7 +203,9 @@ public final class Main {
         PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
         Compiler.Compilation c = compiler(args, def).compile(def);
         for (Problem p : c.problems()) System.err.println(p);
-        boolean ok = true;
+        // an error (a connector not installed, a refused config key, a missing target table) is no pass: the pipeline
+        // cannot start, and a connector that is not installed was not probed at all
+        boolean ok = !c.hasErrors();
         for (var e : c.probe().entrySet()) {
             for (ProbeResult.Check ch : e.getValue().checks())
                 System.out.printf("%-5s %s %s: %s%n", ch.status(), e.getKey(), ch.name(), ch.detail());
@@ -212,21 +217,42 @@ public final class Main {
     static int monitor(String[] args) throws Exception {
         PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
         Compiler.Compilation c = compiler(args, def).compile(def);
-        int code = 0;
+        if (!c.connectorsResolved()) {   // no monitor could be built: say why, and do not report OK by silence
+            for (Problem p : c.problems()) System.err.println(p);
+            return 1;
+        }
+        // Errors in the source's config (a misspelt slot threshold falls back to its default, a dropped table) are
+        // reported, and the monitors still run: the slot lag matters most when the source is in trouble.
+        // Problems elsewhere, e.g. a missing target table, do not touch the source's monitors.
+        List<Problem> sourceErrors = c.problems().stream().filter(p -> p.severity() == Problem.Severity.ERROR
+                && (p.path().equals("source") || p.path().startsWith("source."))).toList();
+        for (Problem p : sourceErrors) System.err.println(p);
+        // the worst outcome wins: LOST, then a check that could not run, then CRITICAL, then WARN
+        int code = 0, rank = 0;
         for (Monitor m : c.monitors()) {
+            int c2, r2;
             try (m) {
                 Monitor.Result r = m.check();
                 System.out.println(r.level() + " " + m.name() + ": " + r.detail() + " " + r.metrics());
-                int c2 = switch (r.level()) {
+                c2 = switch (r.level()) {
                     case OK, ABSENT -> 0;
                     case WARN -> MONITOR_WARN;
                     case CRITICAL -> MONITOR_CRITICAL;
                     case LOST -> SOURCE_LOST;
                 };
-                if (code != SOURCE_LOST && (c2 == SOURCE_LOST || c2 > code)) code = c2;   // LOST outranks the rest
+                r2 = switch (r.level()) { case OK, ABSENT -> 0; case WARN -> 1; case CRITICAL -> 2; case LOST -> 4; };
+            } catch (Exception e) {
+                // e.g. the database is unreachable: nothing is known about the source, which is no OK
+                System.out.println("ERROR " + m.name() + ": " + rootMessage(e));
+                c2 = 1;
+                r2 = 3;
+            }
+            if (r2 > rank) {
+                rank = r2;
+                code = c2;
             }
         }
-        return code;
+        return code == 0 && !sourceErrors.isEmpty() ? 1 : code;
     }
 
     static PipelineDef withParallelism(PipelineDef def, String[] args) {

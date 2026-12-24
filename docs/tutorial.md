@@ -187,6 +187,8 @@ OK    sink connection: PostgreSQL 16.14 (Debian 16.14-1.pgdg13+1)
 OK    sink spill table arus_spill: missing; created when the job is built
 ```
 
+`probe` keluar dengan 1 bila ada check yang `FAIL` atau pipeline punya ERROR (plugin tidak terpasang, kunci salah ketik, tabel tujuan tidak ada). `WARN` tidak menggagalkannya.
+
 Di database sungguhan, inilah yang biasanya perlu disiapkan admin database:
 - `wal_level = logical`, yang butuh restart PostgreSQL;
 - role dengan atribut `REPLICATION` dan hak `SELECT` atas tabelnya;
@@ -265,7 +267,7 @@ arus monitor pipeline.yaml
 OK slot_lag: slot arus_toko: lag 0.0 MB, inactive for 0 s, wal_status reserved {lag_bytes=50520, active=0, inactive_seconds=0}
 ```
 
-Exit code `monitor` adalah 10 untuk WARN dan 11 untuk CRITICAL, jadi perintah ini bisa langsung dipakai di cron atau alat pemantau. Ambangnya diatur di `slot`: `warn_lag_mb`, `critical_lag_mb`, `warn_inactive_min`.
+Exit code `monitor` adalah 10 untuk WARN, 11 untuk CRITICAL, 4 untuk slot yang hilang, dan 1 bila pemeriksaan tidak bisa jalan (database tidak terjangkau, plugin tidak terpasang, config source salah), jadi perintah ini bisa langsung dipakai di cron atau alat pemantau: hanya 0 yang berarti slot sehat. Ambangnya diatur di `slot`: `warn_lag_mb`, `critical_lag_mb`, `warn_inactive_min`.
 
 Lanjutkan dari checkpoint terakhir:
 
@@ -538,7 +540,7 @@ Exit code CLI:
 | Code | Arti |
 |---|---|
 | 0 | ok |
-| 1 | pipeline tidak valid atau job gagal |
+| 1 | pipeline tidak valid atau job gagal; `probe`: ada check yang FAIL atau pipeline punya ERROR; `monitor`: tidak bisa memeriksa |
 | 2 | salah pakai perintah |
 | 3 | `SCHEMA_CHANGED` |
 | 4 | `SOURCE_LOST` |
