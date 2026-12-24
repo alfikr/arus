@@ -224,6 +224,9 @@ public final class PostgresCdcPlugin implements SourcePlugin {
         dbz.setProperty("truncate.handling.mode", "include");
         // declared lengths of text columns in the event schema, so a changed varchar(n) is noticed (RecordConverter)
         dbz.setProperty("column.propagate.source.type", ".*");
+        // Flink CDC sees that a snapshot chunk is done only when a poll of the Debezium queue comes back empty, after
+        // poll.interval.ms (500 ms by default): a pause that long after every chunk (roadmap M1.5 finding 19)
+        dbz.setProperty("poll.interval.ms", "20");
         RecordConverter converter = new RecordConverter(ctx.schema(), listen, ID, ctx.schemaChange(), currentLsn(c));
         // what PostgresSourceBuilder does, with ReplayingDialect in place of PostgresDialect: no change is dropped by
         // the snapshot filter of the stream reader (defect M1.4 no. 1)

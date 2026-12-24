@@ -156,7 +156,14 @@ class ReplicationE2ETest {
     static Process arus(Path log, String... args) throws IOException { return arusWithHeap(log, "1g", args); }
 
     static Process arusWithHeap(Path log, String heap, String... args) throws IOException {
-        List<String> cmd = new ArrayList<>(List.of("java", "-Xmx" + heap, "-XX:+ExitOnOutOfMemoryError", "-jar", JAR.toString()));
+        return arusWithJvm(log, heap, List.of(), args);
+    }
+
+    /** With more JVM options, e.g. a flight recording. */
+    static Process arusWithJvm(Path log, String heap, List<String> jvm, String... args) throws IOException {
+        List<String> cmd = new ArrayList<>(List.of("java", "-Xmx" + heap, "-XX:+ExitOnOutOfMemoryError"));
+        cmd.addAll(jvm);
+        cmd.addAll(List.of("-jar", JAR.toString()));
         cmd.addAll(List.of(args));
         ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(
                 ProcessBuilder.Redirect.appendTo(log.toFile()));

@@ -266,7 +266,7 @@ Temuan:
 11. **`arus run` yang di-kill meninggalkan JAR RPC Flink (sekitar 20 MB) di `/tmp`.** Flink mengekstrak RPC system ke `io.tmp.dirs` setiap kali cluster lokal mulai dan baru menghapusnya saat cluster ditutup. Di tmpfs, sisa dari proses yang di-kill memenuhi memori (sebelumnya dibersihkan manual di antara run e2e). Kini setiap `arus run` memakai `io.tmp.dirs` sendiri, `<java.io.tmpdir>/arus-run-<pid>`. Saat mulai, direktori proses yang sudah tidak hidup dihapus, dan exit normal menghapus direktorinya sendiri.
 12. **Memori sink tidak terbatas saat snapshot tabel besar.** Writer JDBC menahan semua perubahan satu interval checkpoint di heap, lalu menyimpannya sebagai committable di checkpoint. Saat snapshot, itu semua baris yang dibaca dalam satu interval. Kini `max_buffered_rows` (bawaan 100.000 per subtask) membatasinya. Buffer yang penuh ditulis sebagai batch ke `spill_table` (bawaan `arus_spill`, dibuat sink bila belum ada) dalam bentuk wire, jadi field terlindungi tetap terlindungi. Committable hanya menyebut batch-nya. Sesudah checkpoint selesai, committer menerapkan batch berurutan, lalu sisa buffer, dan menghapus batch dalam transaksi yang sama. Tabel tujuan tetap tidak pernah mendahului state yang di-restore. Committable yang semua batch-nya sudah hilang dianggap sudah diterapkan sebelum restore dan dilewati. Batch dari checkpoint yang tidak selesai dihapus sesudah 30 hari. Format committable naik ke versi 4, dan committable versi 3 tetap terbaca.
 
-   Uji beban `LoadE2ETest`: tabel 50 kolom (teks, varchar, integer, bigint, numeric, timestamptz, date, boolean), dengan update, delete, dan insert selama snapshot. Kecil secara bawaan (60.000 baris, termasuk kill -9 sesudah ada batch yang di-spill) supaya ikut `e2e.sh`. Hasil di laptop pengembang (16 core, 12 GB RAM, sumber dan target di satu PostgreSQL dalam Docker), 2 juta baris (1,27 GB), parallelism 2, interval checkpoint 10 detik:
+   Uji beban `LoadE2ETest`: tabel 50 kolom (teks, varchar, integer, bigint, numeric, timestamptz, date, boolean), dengan update, delete, dan insert selama snapshot. Kecil secara bawaan (60.000 baris, termasuk kill -9 sesudah ada batch yang di-spill; sejak temuan 19 200.000 baris dengan checkpoint 2 detik, karena 60.000 baris kini terbaca habis sebelum checkpoint pertama dan kill tidak lagi jatuh di tengah snapshot) supaya ikut `e2e.sh`. Hasil di laptop pengembang (16 core, 12 GB RAM, sumber dan target di satu PostgreSQL dalam Docker), 2 juta baris (1,27 GB), parallelism 2, interval checkpoint 10 detik:
 
    | Run | Heap | Hasil | Throughput | Catatan |
    |---|---|---|---|---|
@@ -296,6 +296,93 @@ Temuan:
 14. **`CREATE TABLE IF NOT EXISTS` tidak aman terhadap start bersamaan.** Dua pipeline dengan target yang sama dan mulai bersamaan saling bertabrakan saat membuat `arus_spill`. Yang kalah gagal start dengan `duplicate key value violates unique constraint "pg_type_typname_nsp_index"`. Ini terlihat di `OperationsE2ETest.schemaChangesAtTheSource`. `arus_commits` (`write_mode: ordered`) punya celah yang sama.
    - Reproduksi: 8 koneksi membuat tabel yang sama serentak, 20 putaran. Hasilnya 140 dari 160 gagal.
    - Kini kedua tabel dibuat lewat `createIfAbsent`. Bila terjadi bentrokan (SQLSTATE `23505`/`42P07`, MySQL 1050), perintahnya diulang sekali. Hasil reproduksi yang sama: 0 dari 160 gagal.
+15. **Setelan connector yang salah tulis diabaikan diam-diam.** Hanya kunci tingkat atas pipeline yang diperiksa. `DeployE2ETest` menulis `snapshot: { chunk_size: 2000 }`, padahal `chunk_size` adalah kunci source, sehingga uji itu sebenarnya memakai chunk bawaan 8096.
+   - Kini compiler memeriksa `config_schema` descriptor (§5.7). Kedua plugin bawaan mendaftar semua kuncinya dengan `additionalProperties: false`.
+   - Kunci asing, tipe yang salah, dan nilai di bawah minimum menjadi ERROR dengan saran kunci terdekat.
+   - `DeployE2ETest` diperbaiki.
+16. **`arus.properties`.** Opsi CLI dan default setelan connector per instalasi (§5.7).
+   - `LoadE2ETest` mengambil `chunk_size`, `max_buffered_rows`, dan opsi progres dari file itu.
+   - Bukti bahwa nilainya terpakai: ada baris yang di-spill, dan jumlah chunk sesuai `chunk_size` dari file.
+17. **Throughput snapshot dan WAL slot, diukur.** Dugaan di temuan no. 12 diuji dengan `LoadE2ETest` dan saklar baru: `-Dload.targetPort=55512` menaruh `ld_dst` di PostgreSQL kedua (`docker compose --profile load`, service `postgres-target`), `-Dload.jfr=FILE` merekam proses pipeline dengan Java Flight Recorder, `-Dload.urlParams` menambah parameter URL sink. Metrik busy/backpressure per task diambil dari REST Flink setiap 5 detik. Mesin sama (16 core), 1 juta baris 50 kolom (634 MB), parallelism 2, checkpoint 10 detik, tanpa kill:
+
+   | Varian | Throughput | Catatan |
+   |---|---|---|
+   | target terpisah, `max_buffered_rows: 20000`, heap 512 MB | 10.100 baris/detik | acuan; 2 juta baris: 8.800 baris/detik |
+   | + `reWriteBatchedInserts=true` | 10.060 | tidak berpengaruh |
+   | `max_buffered_rows: 0`, heap 2,5 GB (tanpa spill) | 10.400 | spill bukan penyebab utama |
+   | writer dan committer di task terpisah (`disableChaining`) | 10.900 | **ditolak**: committable berisi buffer, jadi buffer ada dua salinan di heap; run dengan JFR OOM di 512 MB |
+   | parallelism 4, heap 2 GB | 10.900 | parallelism 4 dengan heap 512 MB: OOM |
+   | eksperimen: source 2 subtask (`parallelism.max` dinaikkan, tidak di-commit) | 11.600 | committer jadi task paling sibuk |
+
+   Kapasitas PostgreSQL target sendiri jauh di atas itu: `INSERT … SELECT` 1 juta baris yang sama 77.000 baris/detik, `COPY` biner dari klien 111.000 baris/detik.
+
+   Temuan:
+   - **WAL slot**: 4,3 GB di temuan no. 12 hampir seluruhnya WAL tulisan target (spill dan upsert) di cluster yang sama. Dengan target terpisah, slot menahan 150 MB untuk 1 juta baris dan 547 MB untuk 2 juta baris. Itu WAL perubahan yang dibuat uji di sumber selama snapshot berjalan, tidak ikut volume snapshot. Target di cluster yang sama dengan sumber tetap didukung, tetapi WAL-nya ikut ditahan slot selama snapshot. Itu perlu masuk perhitungan disk.
+   - **Bukan pembatas**: PostgreSQL target, spill, `reWriteBatchedInserts`, CPU (JVM rata-rata 1,3 core dari 16).
+   - **Pembatasnya jalur tulis sink.** Profil JFR thread sink (writer dan committer satu thread) untuk 2 juta baris (227 detik):
+     - menunggu balasan `executeBatch` upsert 44 detik;
+     - menulis spill 28 detik;
+     - CPU terbanyak di `bind` (konversi `numeric` dan timestamp di pgjdbc), lalu serialisasi wire untuk spill dan committable.
+   - **Commit memblokir writer.** Commit berjalan di thread task itu sesudah checkpoint selesai, jadi selama transaksi berjalan writer tidak menerima baris dan source kena backpressure (46–68% waktu). Menambah parallelism tidak menolong, karena tiap committer menulis baris per baris lewat extended protocol.
+   - **Memori.** `max_buffered_rows` berlaku per subtask sink. Heap perlu sekitar parallelism × `max_buffered_rows` × ukuran baris di memori, ditambah bawaan Flink.
+   - **500 GB.** Dengan 5–6 MB/detik, 500 GB butuh sekitar 1 hari.
+
+   Langkah berikut yang menjanjikan (belum dikerjakan):
+   1. Jalur bulk untuk baris snapshot di PostgreSQL: `COPY` biner ke tabel staging, lalu `INSERT … SELECT … ON CONFLICT`, dalam transaksi commit yang sama. Plafon target yang diukur sekitar 10× laju sekarang.
+   2. Sesudah itu, snapshot paralel di source. Flink CDC membagi chunk ke beberapa reader, dan stream split baru diberikan sesudah checkpoint yang menyusul selesainya semua chunk, sehingga urutan per key tetap terjaga. Kapabilitas `ordering: global` dan `parallelism.max: 1` harus dipisah antara fase snapshot dan fase stream, dan aturan FK (temuan no. 8) perlu ditinjau ulang.
+18. **Jalur COPY di sink PostgreSQL (`bulk_write: copy`, bawaan).** Langkah no. 1 dari temuan 17 (§5.8 "Tulis bulk").
+   - Upsert satu tabel dikumpulkan sampai 5.000 baris atau sampai titik flush jalur lama, lalu ditulis dengan `COPY` teks ke tabel temp `arus_stage_<n>` dan `INSERT … SELECT DISTINCT ON (key) … ON CONFLICT`, dalam transaksi commit yang sama.
+   - Kurang dari 200 upsert tetap di-bind baris per baris. Metrik baru `arus_sink_copied_rows_total`.
+   - `PgCopyTest` menulis data yang sama lewat COPY dan lewat batch ke dua tabel, lalu membandingkan keduanya dengan `EXCEPT`. Datanya memuat NULL, tab/newline/backslash/emoji, bytea, jsonb, uuid, NaN/Infinity, tanggal BC dan `infinity`, update berulang di `write_mode: ordered`, serta delete di tengahnya. Hasilnya identik. Uji juga memastikan 2.800 upsert lewat COPY dan 2 lewat bind.
+
+   Hasil ukur (target terpisah, `max_buffered_rows: 20000`, parallelism 2, checkpoint 10 detik):
+
+   | Run | `batch` | `copy` |
+   |---|---|---|
+   | 2 juta baris, ujung ke ujung | 9.533 baris/detik | 9.975 baris/detik |
+   | task sink sibuk (rata-rata busyTime) | sekitar 45% | 28% |
+
+   Sink jadi jauh lebih ringan, tetapi throughput ujung ke ujung hanya naik sekitar 5%. Pembatasnya kini rantai source:
+   - Task source idle 54% menunggu fetcher Flink CDC, dan fetcher menunggu `ChangeEventQueue` Debezium.
+   - Tidak ada thread yang jenuh: snapshot reader 30% satu core, task source 20%, sink 13%.
+   - PostgreSQL sumber sanggup membaca 200.000 baris tabel itu dalam 0,9 detik.
+   - Eksperimen (tidak di-commit): source 2 atau 4 subtask dengan COPY menghasilkan 12.300–12.600 baris/detik. Antrian Debezium lebih besar (`max.batch.size` 10240, `max.queue.size` 40960, `poll.interval.ms` 50) menghasilkan 11.500–13.300, masih dalam derau.
+   - Fase snapshot sendiri (dari event progres) memakan 193 dari 210 detik run 2 juta baris, jadi angka di atas bukan efek overhead start atau checkpoint terakhir.
+
+   (Satu penyebabnya, jeda 500 ms per chunk, ada di temuan 19.) Pembatas global di sekitar 10–12 ribu baris/detik ini belum ditemukan. Polanya: tidak berubah dengan jumlah reader, spill, target terpisah, atau interval checkpoint. Calon berikutnya untuk diukur: konversi Debezium per chunk (task context baru per chunk, terlihat dari peringatan `slot.drop.on.stop` yang muncul setiap chunk), dan `SELECT count(*)` tiap detik yang dijalankan uji beban sendiri di target.
+
+19. **Pembatas source di temuan 18: jeda 500 ms setiap chunk snapshot.** Dicari dengan rekaman JFR tanpa ambang (`-Dload.jfrSettings=FILE.jfc`; ambang bawaan profil menyembunyikan tunggu di bawah 20 ms).
+   - Flink CDC baru tahu satu chunk selesai ketika `ChangeEventQueue.poll()` Debezium kembali. `poll()` menunggu sampai `max.batch.size` (2048) event terkumpul atau `poll.interval.ms` (bawaan 500 ms) habis. Sisa terakhir setiap chunk selalu kurang dari 2048, jadi setiap chunk diakhiri tunggu penuh 500 ms. Di timeline JFR, chunk 20.000 baris dibaca sekitar 0,55 detik, lalu diam 0,5 detik sebelum split berikut diminta.
+   - Plugin `cdc-postgres` kini memasang `poll.interval.ms: 20`. Batch saat ramai tetap 2048; saat stream sepi fetcher bangun 50 kali per detik, biayanya tidak terukur. Rekaman sesudahnya: semua tunggu poll bertimeout 20 ms.
+   - `LoadE2ETest` kini juga mencetak laju snapshot tunak: chunk yang ter-commit per detik antara event progres pertama dan terakhir yang di antara 0 dan 100%. Laju ujung ke ujung uji 1 juta baris ikut menghitung biaya tetap sekitar 20–25 detik (start JVM dan Flink, checkpoint terakhir, checksum uji), sehingga lebih rendah dari laju snapshot sebenarnya.
+
+   Hasil ukur (1 juta baris, target terpisah, `bulk_write: copy`, `max_buffered_rows` 5000, parallelism 2, checkpoint 10 detik), tiga pasang run diselang-seling dengan build yang sama:
+
+   | `poll.interval.ms` | ujung ke ujung | laju snapshot tunak |
+   |---|---|---|
+   | 500 (lama) | 11.746 / 10.657 / 10.530, rata-rata 10.978 baris/detik | 15.058 / 15.445 / 12.978, rata-rata 14.494 |
+   | 20 | 12.223 / 14.476 / 11.533, rata-rata 12.744 baris/detik | 15.125 / 19.260 / 15.130, rata-rata 16.505 |
+
+   Naik sekitar 16% ujung ke ujung dan 14% tunak; ketiga pasangan berpihak ke 20 ms. Derau antar run besar (±15%), jadi angka satu run tidak cukup untuk membandingkan varian. Eksperimen satu run di temuan 18 (source 2 atau 4 subtask, antrian Debezium besar) karenanya belum membedakan apa pun.
+
+   Yang tersisa sesudah jeda hilang: tidak ada thread yang jenuh (snapshot reader sekitar 47% satu core, task source 20%, tiap subtask sink 14% CPU ditambah sekitar 30% menunggu PostgreSQL target untuk spill dan COPY). Pipeline saling menahan: commit dan spill berjalan di thread task sink, dan selama itu source tertahan backpressure. Buffer jaringan Flink yang lebih besar (16 buffer per channel, 64 floating, 128 MB) tidak mengubah apa pun (13.101 baris/detik, satu run). Langkah berikutnya yang menjanjikan tetap snapshot paralel di source (temuan 17, langkah 2): satu reader menghasilkan sekitar 36.000 baris/detik saat aktif, jadi pembatasnya kini cara pipeline bergantian menunggu, bukan satu komponen.
+
+20. **Metaspace task manager dan job manager bocor setiap job.** Di cluster uji, task manager mati dengan `OutOfMemoryError: Metaspace` sesudah 6 sampai 18 jam pemakaian `e2e.sh`. Setiap job memuat `arus-job.jar` dan plugin di classloader baru (`ChildFirstClassLoader`), dan sesudah job berakhir tidak satu pun kelasnya di-unload. Sesudah satu `DeployE2ETest` dan full GC, task manager masih menahan 2 classloader (masing-masing sekitar 6.000 kelas) tanpa job yang berjalan; job manager juga 2.
+   - Penahannya dicari di heap dump kedua proses (`jcmd GC.heap_dump`, image Flink hanya berisi JRE, jadi `jcmd` disalin dari JDK host), dengan penelusuran jalur terkuat dari GC root ke setiap classloader. Referensi weak, soft, dan phantom diabaikan.
+   - Penahan yang ditemukan:
+     - thread `mysql-cj-abandoned-connection-cleanup` dari Connector/J di plugin jdbc, juga untuk target PostgreSQL, karena driver MySQL dimuat bersama `Drivers`, dan lewat file service `java.sql.Driver` pada pemakaian pertama `DriverManager` di proses itu;
+     - pool Hikari Flink CDC di singleton statis `JdbcConnectionPools`, dengan thread housekeeper-nya. Koneksi pool yang terbuka juga membuat thread `PostgreSQL-JDBC-Cleaner` pgjdbc tetap hidup;
+     - driver yang tertinggal di `DriverManager`: PostgreSQL ter-relokasi milik cdc-postgres (Debezium memakai `DriverManager`) dan `org.apache.calcite.jdbc.Driver` dari `arus-job.jar` (Calcite dipakai mesin ekspresi). `DriverManager` juga meng-inisialisasi kelas driver terdaftar di classloader job berikutnya saat memeriksa izin, jadi rantainya berlanjut dari job ke job.
+   - Perbaikan:
+     - cdc-postgres (`JobRelease`): hook pelepasan classloader di reader, dan `close()` enumerator di job manager, menutup pool Flink CDC dan mencabut semua driver classloader itu. Driver PostgreSQL didaftarkan ulang setiap kali reader atau enumerator dibuat, untuk failover.
+     - jdbc: driver MySQL baru dimuat pada URL MySQL pertama, dengan thread cleanup Connector/J dimatikan (`com.mysql.cj.disableAbandonedConnectionCleanup`, ter-relokasi bersama driver; plugin selalu menutup koneksinya sendiri). File service `java.sql.Driver` dibuang dari JAR plugin. Writer memasang hook yang mencabut driver classloader itu, termasuk Calcite.
+     - Aturannya untuk penulis plugin ada di spesifikasi §5.7.
+   - Bukti:
+     - `ClassLoaderLeakE2ETest` meng-upgrade satu pipeline 30 kali lewat savepoint di cluster (setiap versi job baru) dan memeriksa bahwa task manager tetap proses yang sama dan target sama dengan sumber setiap versi. Dengan kode lama, task manager yang baru di-restart mati karena Metaspace pada job ke-19.
+     - Sesudah perbaikan dan 20 job: full GC menyisakan 0 classloader job di task manager dan 1 di job manager, yang hanya dijangkau lewat referensi lemah. Metaspace turun ke sekitar 62 MB di kedua proses (sebelumnya 239 MB dan 166 MB, tanpa satu kelas pun di-unload).
+     - `JobReleaseTest`: release mencabut driver dari `DriverManager`, dan pendaftaran ulang membuat `DriverManager` kembali menemukannya.
+   - `LoadE2ETest` ukuran bawaan sempat gagal di suite yang sama, bukan karena perbaikan ini: sesudah temuan 19, 60.000 baris terbaca habis sebelum checkpoint pertama, sehingga kill di tengah snapshot tidak pernah terjadi dan uji menunggu sampai batas waktu. Kini bawaannya 200.000 baris dengan checkpoint 2 detik (kill jatuh di 65.000–73.000 baris, tiga run), dan uji langsung gagal dengan pesan jelas bila snapshot selesai sebelum kill.
+   - Catatan: G1 baru meng-unload kelas saat metaspace mendekati ambangnya. Metrik `Status.JVM.Memory.Metaspace.Used` dari REST tetap naik dari job ke job meski tidak ada kebocoran; yang menentukan adalah jumlah classloader sesudah GC.
 
 ## Struktur repo
 

@@ -90,7 +90,8 @@ class DeployE2ETest {
                   username: arus
                   password: ${env:E2E_DB_PASSWORD}
                   tables: [public.orders]
-                  snapshot: { mode: initial, chunk_size: 2000 }
+                  snapshot: { mode: initial }
+                  chunk_size: 2000
                   slot: { name: arus_deploy }
                 nodes:
                   - { id: fresh, type: filter, where: "status <> 'void'" }
@@ -178,11 +179,14 @@ class DeployE2ETest {
         changes(40_001, 1_000);
         waitFor(() -> diff().isEmpty(), Duration.ofMinutes(2), "changes across the upgrade");
 
-        out = cli("status2.log", "status", "--flink", FLINK);
+        // restored from a savepoint taken after the snapshot: done from the start. The JobManager's REST API serves
+        // operator metrics from a cache it refreshes every few seconds, so a job just started may show none yet.
+        String[] status = new String[1];
+        waitFor(() -> (status[0] = cli("status2.log", "status", "--flink", FLINK)).contains("\n  snapshot 100.0%"),
+                Duration.ofSeconds(60), "snapshot progress of deploy@2 in status");
+        out = status[0];
         assertTrue(Pattern.compile("deploy@2\\s+\\w+\\s+RUNNING").matcher(out).find(), out);
         assertTrue(Pattern.compile("deploy@1\\s+\\w+\\s+FINISHED").matcher(out).find(), out);
-        // restored from a savepoint taken after the snapshot: done from the start
-        assertTrue(out.contains("\n  snapshot 100.0%"), out);
 
         out = cli("stop.log", "stop", work.resolve("v2.yaml").toString(), "--flink", FLINK);
         assertTrue(out.startsWith("0\n") && out.contains("deploy@2"), out);

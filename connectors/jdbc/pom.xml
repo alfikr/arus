@@ -22,4 +22,29 @@
     <dependency><groupId>com.mysql</groupId><artifactId>mysql-connector-j</artifactId></dependency>
     <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
   </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>arus-plugin</id>
+            <configuration>
+              <filters combine.children="append">
+                <!-- Drivers uses its driver instances directly. Through the service file, DriverManager's first use in
+                     a process would load the MySQL driver in that job's classloader, and Connector/J's cleanup thread
+                     would keep the classloader for good (roadmap M1.5 finding 20). -->
+                <filter>
+                  <artifact>*:*</artifact>
+                  <excludes><exclude>META-INF/services/java.sql.Driver</exclude></excludes>
+                </filter>
+              </filters>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
 </project>

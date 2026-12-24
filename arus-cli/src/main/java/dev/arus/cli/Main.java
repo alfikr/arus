@@ -36,7 +36,10 @@ import org.apache.flink.util.SerializedThrowable;
  * arus keygen                  key secret for protect.key (spec §5.10), on stdout
  * </pre>
  * Exit codes: 0 ok, 1 invalid pipeline or failed job, 2 usage, 3 SCHEMA_CHANGED, 4 SOURCE_LOST, 5 TRUNCATED; {@code monitor}
- * also 10 for WARN and 11 for CRITICAL.
+ * also 10 for WARN and 11 for CRITICAL. {@code probe} ends with 1 when a check fails or the pipeline has an error,
+ * e.g. a connector that is not installed or an unknown key. {@code monitor} ends with 1 when it could not check: a
+ * connector that is not installed, an error in the source's config, or a check that failed, e.g. an unreachable
+ * database.
  *
  * {@code run} also stands in for the control plane (M4) where the spec puts work outside the job: it runs the
  * source's monitors every {@code --monitor-interval} seconds and stops the pipeline with SOURCE_LOST when a monitor
@@ -61,6 +64,7 @@ public final class Main {
         if (args.length == 0) usage();
         int code;
         try {
+            props = ArusProperties.find(args, System.getenv(), Path.of("").toAbsolutePath(), jarDir());
             code = switch (args[0]) {
                 case "validate" -> validate(args);
                 case "run" -> run(args);
@@ -89,6 +93,16 @@ public final class Main {
         System.exit(code);
     }
 
+    /** The folder of arus.jar; null when run from classes. */
+    static Path jarDir() {
+        try {
+            Path jar = Path.of(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            return Files.isDirectory(jar) ? null : jar.getParent();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     static int usage() {
         System.err.println("usage: arus validate <pipeline.yaml> [--catalog FILE]\n"
                 + "       arus probe <pipeline.yaml> [--catalog FILE]\n"
@@ -104,6 +118,8 @@ public final class Main {
                 + "       arus plugin check <jar>\n"
                 + "       arus plugin install <jar> [--plugins DIR]\n"
                 + "  every pipeline command also takes --plugins DIR (default: ARUS_PLUGINS, else plugins/ next to arus.jar)\n"
+                + "  every command takes --config FILE (default: ARUS_CONFIG, else ./arus.properties, else next to arus.jar):\n"
+                + "  options without --, for all commands or as <command>.<option>, and connector.<plugin id>.<key> defaults\n"
                 + "       arus keygen");
         System.exit(2);
         return 2;
@@ -111,9 +127,29 @@ public final class Main {
 
     static String arg(String[] a, int i) { return i < a.length ? a[i] : String.valueOf(usage()); }
 
+    /** {@code arus.properties} of this invocation ({@link ArusProperties}). */
+    static ArusProperties props = ArusProperties.NONE;
+
+    /** The option on the command line, else in {@code arus.properties} (for this command, then for all), else dflt. */
     static String opt(String[] a, String name, String dflt) {
+        String v = line(a, name);
+        if (v != null) return v;
+        v = a.length == 0 ? null : props.option(a[0], name.substring(2));
+        return v != null ? v : dflt;
+    }
+
+    /** As {@link #opt}, with an environment variable between the command line and the file. */
+    static String optEnv(String[] a, String name, String env) {
+        String v = line(a, name);
+        if (v != null) return v;
+        v = System.getenv(env);
+        return v != null ? v : opt(a, name, null);
+    }
+
+    /** The option on the command line only. */
+    static String line(String[] a, String name) {
         for (int i = 0; i < a.length - 1; i++) if (a[i].equals(name)) return a[i + 1];
-        return dflt;
+        return null;
     }
 
     /** Plugins of the pipeline compiled last; their JARs are the job's user JARs. */
@@ -131,7 +167,14 @@ public final class Main {
         loaded = Plugins.load(Plugins.dir(args), java.util.Arrays.asList(def.source().connector(), def.sink().connector()));
         // libraries inside plugins may look classes up through the context classloader, as they do in a Flink task
         Thread.currentThread().setContextClassLoader(loaded.loader());
-        return new Compiler(loaded.registry(), new SecretResolver(), marks);
+        for (String k : props.unknownConnectors(loaded.registry().all().values().stream()
+                .map(i -> i.descriptor().id()).collect(java.util.stream.Collectors.toSet())))
+            System.err.println("WARNING " + props + ": " + k + " names no installed plugin");
+        ArusProperties file = props;
+        return new Compiler(loaded.registry(), new SecretResolver(), marks).defaults(new Compiler.ConnectorDefaults() {
+            @Override public java.util.Map<String, Object> of(String id) { return file.connectorDefaults(id); }
+            @Override public String origin() { return file.toString(); }
+        });
     }
 
     static Compiler.Compilation compile(PipelineDef def, String[] args) throws IOException {
@@ -160,7 +203,9 @@ public final class Main {
         PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
         Compiler.Compilation c = compiler(args, def).compile(def);
         for (Problem p : c.problems()) System.err.println(p);
-        boolean ok = true;
+        // an error (a connector not installed, a refused config key, a missing target table) is no pass: the pipeline
+        // cannot start, and a connector that is not installed was not probed at all
+        boolean ok = !c.hasErrors();
         for (var e : c.probe().entrySet()) {
             for (ProbeResult.Check ch : e.getValue().checks())
                 System.out.printf("%-5s %s %s: %s%n", ch.status(), e.getKey(), ch.name(), ch.detail());
@@ -172,21 +217,42 @@ public final class Main {
     static int monitor(String[] args) throws Exception {
         PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
         Compiler.Compilation c = compiler(args, def).compile(def);
-        int code = 0;
+        if (!c.connectorsResolved()) {   // no monitor could be built: say why, and do not report OK by silence
+            for (Problem p : c.problems()) System.err.println(p);
+            return 1;
+        }
+        // Errors in the source's config (a misspelt slot threshold falls back to its default, a dropped table) are
+        // reported, and the monitors still run: the slot lag matters most when the source is in trouble.
+        // Problems elsewhere, e.g. a missing target table, do not touch the source's monitors.
+        List<Problem> sourceErrors = c.problems().stream().filter(p -> p.severity() == Problem.Severity.ERROR
+                && (p.path().equals("source") || p.path().startsWith("source."))).toList();
+        for (Problem p : sourceErrors) System.err.println(p);
+        // the worst outcome wins: LOST, then a check that could not run, then CRITICAL, then WARN
+        int code = 0, rank = 0;
         for (Monitor m : c.monitors()) {
+            int c2, r2;
             try (m) {
                 Monitor.Result r = m.check();
                 System.out.println(r.level() + " " + m.name() + ": " + r.detail() + " " + r.metrics());
-                int c2 = switch (r.level()) {
+                c2 = switch (r.level()) {
                     case OK, ABSENT -> 0;
                     case WARN -> MONITOR_WARN;
                     case CRITICAL -> MONITOR_CRITICAL;
                     case LOST -> SOURCE_LOST;
                 };
-                if (code != SOURCE_LOST && (c2 == SOURCE_LOST || c2 > code)) code = c2;   // LOST outranks the rest
+                r2 = switch (r.level()) { case OK, ABSENT -> 0; case WARN -> 1; case CRITICAL -> 2; case LOST -> 4; };
+            } catch (Exception e) {
+                // e.g. the database is unreachable: nothing is known about the source, which is no OK
+                System.out.println("ERROR " + m.name() + ": " + rootMessage(e));
+                c2 = 1;
+                r2 = 3;
+            }
+            if (r2 > rank) {
+                rank = r2;
+                code = c2;
             }
         }
-        return code;
+        return code == 0 && !sourceErrors.isEmpty() ? 1 : code;
     }
 
     static PipelineDef withParallelism(PipelineDef def, String[] args) {
@@ -220,7 +286,10 @@ public final class Main {
         Compiler.Compilation c = compile(def, args);
         if (c.hasErrors()) return 1;
 
-        Path checkpoints = Path.of(opt(args, "--checkpoints", "checkpoints/" + def.name())).toAbsolutePath();
+        // on the command line: this pipeline's folder; in arus.properties: the folder of all pipelines
+        String cpLine = line(args, "--checkpoints"), cpFile = cpLine != null ? null : props.option("run", "checkpoints");
+        Path checkpoints = (cpLine != null ? Path.of(cpLine) : cpFile != null ? Path.of(cpFile).resolve(def.name())
+                : Path.of("checkpoints", def.name())).toAbsolutePath();
         Files.createDirectories(checkpoints);
         String restore = opt(args, "--restore", null);
         if ("latest".equals(restore)) {

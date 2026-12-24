@@ -41,7 +41,13 @@ import org.apache.flink.api.connector.sink2.Sink;
  *   batch_size: 500
  *   max_buffered_rows: 100000                        # changes per subtask held in memory; 0: no bound
  *   spill_table: arus_spill                          # where a full buffer goes until its checkpoint completes
+ *   bulk_write: copy                                 # copy (PostgreSQL default) | batch
  * </pre>
+ *
+ * {@code bulk_write: copy} (PostgreSQL only, its default) writes the upserts of a table that gather in a transaction
+ * with COPY into a temporary staging table and one {@code INSERT … SELECT … ON CONFLICT} ({@link PgCopy}); fewer than
+ * {@link JdbcCommitter#COPY_MIN} of them, and every delete, go row by row as under {@code batch}. The result is the
+ * same; COPY is several times faster for snapshots and big checkpoints.
  *
  * {@code max_buffered_rows} bounds the changes a sink subtask holds in memory between two checkpoints. A full buffer
  * is written to {@code spill_table} in the target (created if missing) with its fields still protected, and applied
@@ -103,6 +109,11 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                     + "truncate removes nothing"));
         if (!Set.of("enforce", "ignore").contains(c.string("foreign_keys", "enforce")))
             p.add(Problem.error(path + ".foreign_keys", "must be enforce or ignore"));
+        String bulk = c.string("bulk_write", null);
+        if (bulk != null && !Set.of("copy", "batch").contains(bulk))
+            p.add(Problem.error(path + ".bulk_write", "must be copy or batch"));
+        else if ("copy".equals(bulk) && c.string("url", "").startsWith("jdbc:mysql:"))
+            p.add(Problem.error(path + ".bulk_write", "copy needs PostgreSQL; MySQL writes with batch"));
         if (c.integer("batch_size", 500) < 1) p.add(Problem.error(path + ".batch_size", "must be at least 1"));
         if (maxBuffered(c) < 0) p.add(Problem.error(path + ".max_buffered_rows", "must be 0 (no bound) or more"));
         else if (maxBuffered(c) == 0 && c.has("spill_table"))
@@ -346,6 +357,7 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         CommitMarks marks = null;
         Spill spill = maxBuffered(c) > 0 ? Spill.of(d, spillTable(c)) : null;
         try (Connection conn = TargetCatalog.connect(c)) {
+            boolean copy = d == Dialect.POSTGRES && !c.string("bulk_write", "copy").equals("batch");
             for (Schema.Table s : ctx.schema().tables()) {
                 String tname = target(c, s.name());
                 TargetCatalog.Table t = TargetCatalog.read(conn, d, tname);
@@ -362,6 +374,8 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                 String table = d.table(tname);
                 boolean truncates = c.string("on_truncate", "fail").equals("delete");
                 String sd = onDelete.equals("soft_delete") ? d.quote(c.string("soft_delete_column")) : null;
+                LogicalType[] types = s.fields().stream().map(Schema.Field::type).toArray(LogicalType[]::new);
+                int[] key = s.primaryKey().stream().mapToInt(s::indexOf).toArray();
                 plans.add(new TablePlan(s.name(), tname,
                         d.upsert(table, cols, ph, s.primaryKey()),
                         onDelete.equals("delete") ? "DELETE FROM " + table + " WHERE " + where : null,
@@ -369,8 +383,8 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                         !truncates || onDelete.equals("ignore") ? null
                                 : sd != null ? "UPDATE " + table + " SET " + sd + " = ? WHERE " + sd + " IS NULL"
                                 : "DELETE FROM " + table,
-                        s.fields().stream().map(Schema.Field::type).toArray(LogicalType[]::new),
-                        s.primaryKey().stream().mapToInt(s::indexOf).toArray()));
+                        types, key,
+                        copy ? PgCopy.plan(plans.size(), table, cols, ph, types, key, s.primaryKey()) : null));
             }
             if (ordered(c)) {
                 marks = CommitMarks.of(d, commitTable(c));

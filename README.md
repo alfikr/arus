@@ -6,6 +6,7 @@ Engine stream ETL berbasis Flink dengan siklus hidup ML bawaan (dataset → trai
 
 Record mengalir dari source lewat `protect` (field sensitif dienkripsi), validasi, dan `context_dispatch` ke `onnx_infer` per context, lalu `signal_merge` ke sink. Route mengganti release model saat job berjalan. Sink dataset dan feedback menjadi bahan training ulang. Gambar dibuat ulang dengan `python3 docs/tools/flow_gif.py`.
 
+- Tutorial: [docs/tutorial.md](docs/tutorial.md) (replikasi PostgreSQL ke PostgreSQL/MySQL, dari `validate` sampai upgrade di cluster)
 - Spesifikasi: [docs/arus-spec.md](docs/arus-spec.md)
 - Riwayat: [docs/archive/gde-spec-v1.md](docs/archive/gde-spec-v1.md) (Generic Decision Engine, konsep pendahulu)
 

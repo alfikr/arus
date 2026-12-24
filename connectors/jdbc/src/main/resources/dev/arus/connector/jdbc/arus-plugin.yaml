@@ -4,8 +4,26 @@ kind: sink
 node_type: jdbc
 spi: ">=0.1 <1.0"
 flink: ">=1.20 <2.0"
-config_schema:
+config_schema:                     # spec §5.7; checked by the compiler, unknown keys are errors
   required: [url, username]
+  additionalProperties: false
+  properties:
+    url: { type: string }
+    username: { type: string }
+    password: { type: string, x-arus-secret: true }
+    batch_size: { type: integer, minimum: 1 }
+    upsert_key: { type: string }
+    table_mapping: { type: object }
+    write_mode: { type: string }
+    commit_table: { type: string }
+    max_buffered_rows: { type: integer, minimum: 0 }
+    spill_table: { type: string }
+    bulk_write: { type: string }
+    foreign_keys: { type: string }
+    on_delete: { type: string }
+    soft_delete_column: { type: string }
+    on_truncate: { type: string }
+    schema_change: { type: string }
 capabilities:
   delivery: idempotent_upsert      # written in one transaction after each completed checkpoint; replay rewrites the same rows
   upsert_key: true

@@ -46,6 +46,10 @@ final class JdbcCommitter implements Committer<Changes> {
     private final String sessionSetup;
     private final MetricGroup metrics;
     private final Counter upserts, deletes, transactions;
+    /** Upserts written with COPY ({@code arus_sink_copied_rows_total}). */
+    final Counter copied;
+    /** Staging tables made in the session of {@link #conn}. */
+    private final java.util.Set<String> stages = new java.util.HashSet<>();
     /** Rows written per source operation: snapshot, insert, update, delete (spec §5.8 "Pemantauan"). */
     private final Map<ArusRecord.Op, Counter> rows = new java.util.EnumMap<>(ArusRecord.Op.class);
     private final Map<String, Counter> rejected = new HashMap<>();
@@ -77,6 +81,7 @@ final class JdbcCommitter implements Committer<Changes> {
         this.upserts = metrics.counter("arus_sink_upserts_total");
         this.deletes = metrics.counter("arus_sink_deletes_total");
         this.transactions = metrics.counter("arus_sink_transactions_total");
+        this.copied = metrics.counter("arus_sink_copied_rows_total");
         this.skipped = metrics.counter("arus_sink_committables_skipped_total");
         for (ArusRecord.Op op : ArusRecord.Op.values())
             rows.put(op, metrics.addGroup("op", opName(op)).counter("arus_sink_rows_total"));
@@ -175,6 +180,10 @@ final class JdbcCommitter implements Committer<Changes> {
     }
 
     static final int SPILL_PAGE = 1000;
+    /** {@code bulk_write: copy}: fewer upserts than this go row by row; a COPY, an INSERT and a TRUNCATE cost more. */
+    static final int COPY_MIN = 200;
+    /** Upserts of a table that go in one COPY at most: they wait decrypted in memory. */
+    static final int COPY_ROWS = 5000;
 
     /** True when every spilled batch of the committable is gone: a commit before the restore applied and deleted them. */
     private boolean spilledAlreadyApplied(Connection c, Changes changes) throws SQLException, IOException {
@@ -215,7 +224,10 @@ final class JdbcCommitter implements Committer<Changes> {
         final Connection c;
         final boolean ordered;
         final Map<String, PreparedStatement> stmts = new HashMap<>();
-        PreparedStatement last;
+        /** Upserts waiting for COPY, per source table ({@code bulk_write: copy}). */
+        final Map<String, Staged> staged = new HashMap<>();
+        /** Under {@code ordered}: the statement or staging of the pending batch. */
+        Object last;
         int n;
         long oldestChange = Long.MAX_VALUE;
 
@@ -237,6 +249,7 @@ final class JdbcCommitter implements Committer<Changes> {
                 // every change before it runs first, then the truncate, then the rest
                 if (p.truncateSql() == null) return;
                 for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+                for (Staged st : staged.values()) st.write();
                 try (PreparedStatement ps = c.prepareStatement(p.truncateSql())) {
                     if (p.softDeleteSql() != null) ps.setObject(1, OffsetDateTime.ofInstant(r.committedAt() == ArusRecord.NO_TIME
                             ? Instant.now() : Instant.ofEpochMilli(r.committedAt()), ZoneOffset.UTC));
@@ -261,24 +274,60 @@ final class JdbcCommitter implements Committer<Changes> {
                     ps.addBatch();
                     deletes.inc();
                 }
+            } else if (p.copy() != null) {
+                Staged st = staged.computeIfAbsent(p.source(), x -> new Staged(p));
+                last = runBefore(ordered, last, st);
+                st.rows.add(r);
+                upserts.inc();
+                if (st.rows.size() >= COPY_ROWS) st.write();
             } else {
                 PreparedStatement ps = stmts.computeIfAbsent(p.upsertSql(), s -> prepare(c, s));
                 last = runBefore(ordered, last, ps);
-                Object[] v = r.values();
-                for (int i = 0; i < v.length; i++) bind(ps, i + 1, p.types()[i], v[i]);
+                bindRow(ps, p, r);
                 ps.addBatch();
                 upserts.inc();
             }
             if (++n % batchSize == 0) run();
         }
 
+        /** Every batch_size changes: the statement batches run; staged upserts wait for COPY_ROWS or the end. */
         private void run() throws SQLException {
-            if (ordered) { if (last != null) last.executeBatch(); }
+            if (ordered) { if (last instanceof PreparedStatement ps) ps.executeBatch(); }
             else for (PreparedStatement ps : stmts.values()) ps.executeBatch();
         }
 
-        /** The end of a spilled batch or of the records: what is batched runs. */
-        void end() throws SQLException { run(); }
+        /** The end of a spilled batch or of the records: what is batched or staged runs. */
+        void end() throws SQLException {
+            if (ordered) { if (last != null) flush(last); }
+            else {
+                for (PreparedStatement ps : stmts.values()) ps.executeBatch();
+                for (Staged st : staged.values()) st.write();
+            }
+        }
+
+        /** Upserts of one table, written with COPY through its staging table, or row by row when they are few. */
+        final class Staged {
+            final TablePlan p;
+            final List<ArusRecord> rows = new java.util.ArrayList<>();
+
+            Staged(TablePlan p) { this.p = p; }
+
+            void write() throws SQLException {
+                if (rows.isEmpty()) return;
+                if (rows.size() < COPY_MIN) {
+                    PreparedStatement ps = stmts.computeIfAbsent(p.upsertSql(), s -> prepare(c, s));
+                    for (ArusRecord r : rows) {
+                        bindRow(ps, p, r);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                } else {
+                    copy(c, p, rows);
+                    copied.inc(rows.size());
+                }
+                rows.clear();
+            }
+        }
 
         @Override
         public void close() throws SQLException {
@@ -287,9 +336,50 @@ final class JdbcCommitter implements Committer<Changes> {
     }
 
     /** Under {@code ordered}: runs the pending batch of the previous statement when the next change uses another one. */
-    private static PreparedStatement runBefore(boolean ordered, PreparedStatement last, PreparedStatement next) throws SQLException {
-        if (ordered && last != null && last != next) last.executeBatch();
+    private static Object runBefore(boolean ordered, Object last, Object next) throws SQLException {
+        if (ordered && last != null && last != next) flush(last);
         return next;
+    }
+
+    private static void flush(Object pending) throws SQLException {
+        if (pending instanceof PreparedStatement ps) ps.executeBatch();
+        else ((Part.Staged) pending).write();
+    }
+
+    private static void bindRow(PreparedStatement ps, TablePlan p, ArusRecord r) throws SQLException {
+        Object[] v = r.values();
+        for (int i = 0; i < v.length; i++) bind(ps, i + 1, p.types()[i], v[i]);
+    }
+
+    /** COPY into the staging table of {@code p}, then into the target, and the staging table is emptied. */
+    private void copy(Connection c, TablePlan p, List<ArusRecord> rows) throws SQLException {
+        PgCopy.Plan cp = p.copy();
+        try (var st = c.createStatement()) {
+            if (stages.add(cp.stage())) st.execute(cp.create());
+        }
+        org.postgresql.copy.CopyIn in = c.unwrap(org.postgresql.PGConnection.class).getCopyAPI().copyIn(cp.copy());
+        try {
+            StringBuilder b = new StringBuilder(1 << 16);
+            long seq = 0;
+            for (ArusRecord r : rows) {
+                PgCopy.row(b, p.types(), r.values(), seq++);
+                if (b.length() >= 1 << 20) send(in, b);
+            }
+            send(in, b);
+            in.endCopy();
+        } finally {
+            if (in.isActive()) in.cancelCopy();
+        }
+        try (var st = c.createStatement()) {
+            st.executeUpdate(cp.insert());
+            st.execute(cp.clear());
+        }
+    }
+
+    private static void send(org.postgresql.copy.CopyIn in, StringBuilder b) throws SQLException {
+        byte[] bytes = b.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        in.writeToCopy(bytes, 0, bytes.length);
+        b.setLength(0);
     }
 
     private boolean applied(Connection c, String id) throws SQLException {
@@ -378,6 +468,7 @@ final class JdbcCommitter implements Committer<Changes> {
                 st.execute(sessionSetup);
             }
             conn.setAutoCommit(false);
+            stages.clear();
         }
         return conn;
     }

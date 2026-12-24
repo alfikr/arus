@@ -46,7 +46,7 @@ final class Cluster {
     private Cluster() {}
 
     static Configuration rest(String[] args) {
-        String url = Main.opt(args, "--flink", System.getenv("ARUS_FLINK"));
+        String url = Main.optEnv(args, "--flink", "ARUS_FLINK");
         if (url == null) throw new IllegalArgumentException("--flink URL of the Flink REST endpoint is required");
         URI u = URI.create(url);
         if (u.getHost() == null) throw new IllegalArgumentException("--flink needs a URL such as http://flink:8081");

@@ -275,6 +275,11 @@ Semua source dan sink, termasuk yang bawaan (`kafka`, `cdc`, `file`, `jdbc`, …
 - Plugin WAJIB men-*shade* dependensinya sendiri (direlokasi ke paket pribadi plugin, mis. `arus.shaded.<plugin>.com.fasterxml.jackson`). Yang boleh diambil dari engine hanya **Arus SPI** dan API Flink yang disediakan runtime. Semua plugin dimuat di classloader job Flink yang sama; Arus tidak memakai classloader per plugin.
 - Arus menyediakan templat build plugin (Maven/Gradle) dengan relokasi yang sudah diatur. Test kit (lihat Uji kesesuaian) WAJIB menolak JAR yang memuat kelas di luar paket pribadinya selain Arus SPI dan API Flink. Satu job Flink memuat banyak connector dalam satu classloader, dan spike sudah menunjukkan bentroknya: Debezium membawa Jackson lama yang mematahkan Jackson milik engine, dan source CDC diam-diam butuh `flink-connector-base` serta `flink-table-api-java`.
 - Engine memverifikasi hash JAR saat dipasang dan sebelum dimuat ke job, sama seperti artefak ONNX (§12).
+- Plugin WAJIB melepas apa pun yang hidup lebih lama dari job dan menunjuk ke classloader job: thread milik pustaka yang dibundel, driver JDBC di `DriverManager`, pool koneksi di field statis. Di cluster Flink, setiap job memuat ulang `arus-job.jar` dan semua plugin di classloader baru, di task manager maupun job manager. Satu referensi yang tertinggal menahan semua kelas job itu di metaspace, sampai proses cluster mati kehabisan metaspace sesudah belasan job. Titik pelepasannya:
+  - di task manager, hook `getUserCodeClassLoader().registerReleaseHookIfAbsent(...)` dari `SourceReaderContext` atau `WriterInitContext`, yang dijalankan Flink saat classloader job dilepas;
+  - di job manager, `close()` enumerator. Enumerator juga ditutup saat failover, lalu dibuat lagi di classloader yang sama; apa yang dilepas di sana harus bisa dibuat ulang.
+
+  `DriverManager` hanya mengizinkan kelas yang bisa melihat sebuah driver untuk mencabutnya, jadi pencabutan dijalankan dari kelas plugin. Plugin yang memakai driver JDBC lewat instance-nya sendiri tidak memuat file `META-INF/services/java.sql.Driver`, supaya `DriverManager` tidak memuat driver itu atas namanya. `ClassLoaderLeakE2ETest` di test kit menjalankan 30 job berturut-turut di satu cluster.
 
 **Descriptor.**
 
@@ -299,6 +304,29 @@ monitors: [slot_lag]             # pemeriksaan di luar job (lihat Monitor)
 resources: [replication_slot, publication, heartbeat_table]   # dibuat di sistem pemakai (lihat Sumber daya eksternal)
 state_version: 3
 ```
+
+**`config_schema` juga diperiksa compiler**, sebelum `validate` milik plugin. Yang didukung adalah subset JSON Schema: `required`, `properties` (`type`, `minimum`, `enum`, dan untuk object lagi `properties`/`required`/`additionalProperties`), serta `additionalProperties`.
+- Dengan `additionalProperties: false`, kunci yang tidak terdaftar adalah ERROR. Pesannya menyebut kunci terdaftar yang paling mirip, atau tingkat tempat kunci itu seharusnya, mis. `source.snapshot.chunk_size: unknown key; chunk_size belongs one level up, at source.chunk_size`. Typo seperti itu tidak lagi diabaikan diam-diam.
+- Tanpa `additionalProperties: false`, kunci lain diloloskan seperti di JSON Schema, sehingga plugin lama tetap jalan. Plugin bawaan menutup schema-nya.
+- Nilai skalar boleh berupa string yang bisa diparse (dari `arus.properties` atau referensi secret). Pesan galat tidak pernah memuat nilai.
+
+**`arus.properties`.** Setelan instalasi yang tidak perlu diulang di setiap baris perintah atau pipeline:
+```properties
+# opsi CLI tanpa --, untuk semua perintah atau untuk satu perintah (run., deploy., ...)
+plugins=/opt/arus/plugins
+flink=http://flink:8081
+checkpoints=/var/lib/arus/checkpoints        # run: satu folder per pipeline di bawahnya
+run.metrics-port=9249
+run.events=/var/log/arus/events.jsonl
+# default setelan connector, per id plugin; kunci bertingkat dengan titik
+connector.arus.jdbc.max_buffered_rows=50000
+connector.arus.cdc-postgres.chunk_size=20000
+connector.arus.cdc-postgres.slot.warn_lag_mb=1024
+```
+- Dicari di `--config FILE`, lalu `ARUS_CONFIG`, lalu `./arus.properties`, lalu di sebelah `arus.jar`. Tidak ada file tidak apa-apa; file yang disebut tapi tidak ada adalah galat.
+- Prioritas opsi: baris perintah, lalu `ARUS_PLUGINS`/`ARUS_FLINK` (khusus `plugins` dan `flink`), lalu `<perintah>.<opsi>`, lalu `<opsi>`, lalu bawaan. Opsi per run (`--restore`, `--allow-non-restored-state`) hanya di baris perintah.
+- Prioritas setelan connector: yang ditulis pipeline, lalu `connector.<id>.<kunci>`, lalu bawaan plugin. Nilai dari file diberi tipe menurut `config_schema` (list dipisah koma) dan diperiksa seperti setelan pipeline. Galatnya menyebut file asalnya. Nilai boleh berupa referensi secret (`${env:...}`).
+- Kunci yang tidak dikenal adalah galat, dengan saran kunci terdekat. `connector.*` untuk plugin yang tidak terpasang adalah peringatan.
 
 **Capability adalah janji yang diperiksa compiler**, bukan dokumentasi. Compiler WAJIB menolak pipeline yang bergantung pada capability yang tidak dijanjikan, antara lain:
 - node stateful per subject (mis. `onnx_infer` dengan fitur riwayat) di belakang source dengan `ordering` yang tidak menjamin urutan per `subject_key` (§5.4), kecuali node dikonfigurasi menangani record tidak berurutan;
@@ -393,6 +421,7 @@ sink:
   foreign_keys: enforce               # enforce | ignore (arus.jdbc)
   max_buffered_rows: 100000           # perubahan per subtask di memori; 0: tanpa batas (arus.jdbc)
   spill_table: arus_spill             # tempat buffer yang penuh sampai checkpoint-nya selesai (arus.jdbc)
+  bulk_write: copy                    # copy (bawaan PostgreSQL) | batch (arus.jdbc)
 ```
 
 **Apa yang tidak berlaku.**
@@ -434,6 +463,15 @@ sink:
   - Batch yang semuanya sudah hilang berarti committable itu sudah diterapkan sebelum restore, jadi dilewati. Batch yang hilang sebagian atau kurang baris adalah galat.
   - Batch dari checkpoint yang tidak pernah selesai tidak pernah diterapkan, dan dihapus sesudah 30 hari.
   - Harganya: perubahan yang di-spill ditulis dua kali ke tujuan.
+
+**Tulis bulk (`bulk_write`).** Di PostgreSQL, bawaannya `copy`:
+- Upsert satu tabel yang terkumpul dalam satu transaksi commit dikirim dengan `COPY` ke tabel staging sementara milik sesi sink.
+- Lalu satu `INSERT … SELECT … ON CONFLICT` memindahkannya ke tabel tujuan, dalam transaksi yang sama.
+- Kolom staging bertipe sama dengan parameter upsert baris per baris, dan SELECT memakai ekspresi yang sama (`CAST(… AS jsonb)`), jadi tujuan mengonversi nilai persis seperti pada upsert biasa.
+- `DISTINCT ON` key dengan urutan masuk menyisakan perubahan terakhir per baris, sama dengan menjalankan upsert-nya bergantian.
+- Titik flush sama dengan jalur baris per baris (pergantian statement di `write_mode: ordered`, truncate, akhir batch spill), jadi urutan terhadap delete tidak berubah.
+- Kurang dari 200 upsert, dan semua delete, tetap ditulis baris per baris.
+- `batch` menulis baris per baris. MySQL hanya mendukung `batch`; `copy` di MySQL adalah galat validasi.
 
 **Perubahan schema di sumber.** `schema_change` menentukan reaksi pipeline:
 - `fail` (bawaan): pipeline berhenti dengan status `SCHEMA_CHANGED`. Pemakai membuat versi pipeline baru, yang di-deploy lewat savepoint, sehingga posisi source tidak hilang.

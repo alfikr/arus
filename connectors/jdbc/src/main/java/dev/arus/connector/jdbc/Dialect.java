@@ -12,7 +12,12 @@ enum Dialect {
 
         @Override
         String upsert(String table, List<String> cols, List<String> placeholders, List<String> key) {
-            String insert = "INSERT INTO " + table + " (" + join(cols) + ") VALUES (" + String.join(", ", placeholders) + ")";
+            return upsertFrom(table, cols, "VALUES (" + String.join(", ", placeholders) + ")", key);
+        }
+
+        @Override
+        String upsertFrom(String table, List<String> cols, String source, List<String> key) {
+            String insert = "INSERT INTO " + table + " (" + join(cols) + ") " + source;
             List<String> rest = cols.stream().filter(c -> !key.contains(c)).toList();
             String conflict = " ON CONFLICT (" + join(key) + ") ";
             if (rest.isEmpty()) return insert + conflict + "DO NOTHING";
@@ -160,6 +165,11 @@ enum Dialect {
     abstract String upsert(String table, List<String> cols, List<String> placeholders, List<String> key);
 
     abstract String placeholder(String targetType);
+
+    /** The upsert with its rows from {@code source}, a VALUES list or a SELECT ({@link PgCopy}). */
+    String upsertFrom(String table, List<String> cols, String source, List<String> key) {
+        throw new UnsupportedOperationException(name() + " has no upsert from a query");
+    }
 
     /** Target column → logical type; null = not supported. */
     abstract LogicalType map(String type, Integer precision, Integer scale, Integer dtPrecision, String columnType, Integer length);
