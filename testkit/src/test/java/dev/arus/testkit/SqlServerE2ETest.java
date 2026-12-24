@@ -44,6 +44,7 @@ class SqlServerE2ETest {
     static final String MS = "jdbc:sqlserver://127.0.0.1:55513;encrypt=false";
     static final String SA_PASSWORD = "Arus_sa_2026!";
     static final int ORDERS = 20_000;
+    static final int HALF = 150_000;
     static Path work;
 
     @BeforeAll
@@ -58,13 +59,13 @@ class SqlServerE2ETest {
         work = Files.createTempDirectory("arus-e2e-mssql");
         try (Connection c = sa("master"); Statement st = c.createStatement()) {
             st.execute("IF SUSER_ID('arus') IS NULL CREATE LOGIN arus WITH PASSWORD = 'arus', CHECK_POLICY = OFF");
-            for (String db : List.of("shop", "replica", "lost")) {
+            for (String db : List.of("shop", "replica", "lost", "half")) {
                 st.execute("IF DB_ID('" + db + "') IS NOT NULL BEGIN ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK "
                         + "IMMEDIATE; DROP DATABASE [" + db + "] END");
                 st.execute("CREATE DATABASE [" + db + "]");
             }
         }
-        for (String db : List.of("shop", "replica", "lost"))
+        for (String db : List.of("shop", "replica", "lost", "half"))
             try (Connection c = sa(db); Statement st = c.createStatement()) {
                 st.execute("CREATE USER arus FOR LOGIN arus");
                 st.execute("ALTER ROLE db_owner ADD MEMBER arus");
@@ -118,6 +119,16 @@ class SqlServerE2ETest {
             st.execute("CREATE TABLE dbo.lossy (id bigint PRIMARY KEY, customer nvarchar(max) NOT NULL, amount decimal(12,1), "
                     + "status nvarchar(20), paid bit, day date, created_at datetime2(6) NOT NULL, attrs nvarchar(max), note varchar(max))");
         }
+        try (Connection c = sa("half"); Statement st = c.createStatement()) {
+            st.execute("EXEC sys.sp_cdc_enable_db");
+            st.execute("CREATE TABLE dbo.half (id bigint PRIMARY KEY, v int NOT NULL, pad nvarchar(40) NOT NULL)");
+            st.execute("WITH n AS (SELECT TOP (" + HALF + ") ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) g "
+                    + "FROM sys.all_columns a CROSS JOIN sys.all_columns b) INSERT INTO dbo.half SELECT g, 0, REPLICATE(N'x', 40) FROM n");
+            st.execute("EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'half', @role_name = NULL");
+        }
+        try (Connection c = pg("ms_replica"); Statement st = c.createStatement()) {
+            st.execute("CREATE TABLE public.half (id bigint PRIMARY KEY, v int NOT NULL, pad varchar(40) NOT NULL)");
+        }
         try (Connection c = sa("lost"); Statement st = c.createStatement()) {
             st.execute("EXEC sys.sp_cdc_enable_db");
             st.execute("CREATE TABLE dbo.l (id int PRIMARY KEY, v nvarchar(20))");
@@ -158,8 +169,8 @@ class SqlServerE2ETest {
                   password: ${env:E2E_DB_PASSWORD}
                   encrypt: false
                   tables: [%s]
-                  chunk_size: 1000
-                """.formatted(db, tables);
+                  chunk_size: %d
+                """.formatted(db, tables, db.equals("half") ? 200_000 : 1000);
     }
 
     static final String PG_SINK = """
@@ -170,7 +181,7 @@ class SqlServerE2ETest {
               url: jdbc:postgresql://127.0.0.1:55510/ms_replica
               username: arus
               password: ${env:E2E_DB_PASSWORD}
-              table_mapping: { dbo.orders: public.orders, dbo.order_items: public.order_items, dbo.l: public.l }
+              table_mapping: { dbo.orders: public.orders, dbo.order_items: public.order_items, dbo.l: public.l, dbo.half: public.half }
             """;
 
     // canonical rows: the same text from either database
@@ -414,5 +425,50 @@ class SqlServerE2ETest {
         String out = Files.readString(log);
         assertEquals(4, b.exitValue(), out);
         assertTrue(out.contains("SOURCE_LOST") && out.contains("cleanup job"), out);
+    }
+    /**
+     * A checkpoint in the middle of a snapshot chunk (roadmap M1.5 finding 22): the chunk's rows reach the target
+     * together or not at all, and rows deleted at the source while the pipeline is down do not survive the restore.
+     */
+    @Test
+    void deleteAfterACheckpointInTheMiddleOfAChunk() throws Exception {
+        Path f = pipeline("ms-half", msSource("half", "dbo.half"), PG_SINK + "  max_buffered_rows: 500\n");
+        Files.writeString(f, Files.readString(f).replace("checkpoint_interval: 2s", "checkpoint_interval: 1s"));
+        Path log = work.resolve("ms-half.log"), chk = work.resolve("chk-ms-half");
+        Process a = arus(log, "run", f.toString(), "--checkpoints", chk.toString());
+        try {
+            waitFor(() -> hasCheckpoint(chk) && ReplicationE2ETest.count(pg("ms_replica"), "public.half") > 0,
+                    Duration.ofSeconds(180), "committed rows", log);
+        } finally {
+            a.destroyForcibly().waitFor();
+        }
+        long committed = ReplicationE2ETest.count(pg("ms_replica"), "public.half");
+        System.out.printf("killed -9 with %d of %d rows of the chunk committed%n", committed, HALF);
+        assertEquals(HALF, committed, "a checkpoint committed part of a chunk");
+        try (Connection c = ms("half"); Statement st = c.createStatement()) {
+            st.execute("DELETE FROM dbo.half WHERE id % 97 = 1");
+            st.execute("UPDATE dbo.half SET v = 1 WHERE id % 89 = 0");
+        }
+        long updated = java.util.stream.LongStream.rangeClosed(1, HALF).filter(i -> i % 89 == 0 && i % 97 != 1).count();
+        // captured before the restore, so the chunk read again has watermarks above the deletes
+        waitFor(() -> {
+            try (Connection c = sa("half"); Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM cdc.dbo_half_CT WHERE __$operation = 4")) {
+                rs.next();
+                return rs.getInt(1) == updated;
+            }
+        }, Duration.ofSeconds(60), "deletes and updates captured", log);
+        Process b = arus(log, "run", f.toString(), "--checkpoints", chk.toString(), "--restore", "latest");
+        String q = "SELECT id, v FROM %s ORDER BY id";
+        try {
+            waitFor(() -> {
+                try (Connection s = ms("half"); Connection t = pg("ms_replica")) {
+                    return compare("half", rows(s, q.formatted("dbo.half")), rows(t, q.formatted("public.half"))).isEmpty();
+                }
+            }, Duration.ofSeconds(180), "target equal to the source", log);
+        } finally {
+            b.destroy();
+            b.waitFor(30, TimeUnit.SECONDS);
+        }
     }
 }

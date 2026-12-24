@@ -393,7 +393,7 @@ Temuan:
    - Celah karena cleanup:
      - Job cleanup menghapus change row dan `cdc.lsn_time_mapping` di bawah low watermark. Restore dengan posisi di bawah `MIN(start_lsn)` mapping itu, atau dengan mapping kosong, berhenti dengan `SOURCE_LOST` (`CheckingDialect`, sebelum stream split dibaca).
      - Aturan ini konservatif. Batas bawah itu milik database, bukan milik tabel, jadi pipeline yang tabelnya sepi lebih lama dari retention bisa dihentikan walau tidak ada yang hilang.
-     - Defect filter snapshot milik PostgreSQL tidak berlaku di sini, karena posisi SQL Server adalah LSN commit.
+     - Defect filter snapshot milik PostgreSQL (temuan 2) tidak berlaku di sini, karena posisi SQL Server adalah LSN commit. Chunk yang setengah ter-commit tetap kena; diperbaiki di temuan 22.
    - Sink:
      - Upsert memakai `MERGE ... WITH (HOLDLOCK)`. `createIfAbsent`, `LIMIT`, `ADD COLUMN`, tipe biner, dan skema bawaan kini menjadi hook dialek.
      - Panjang `nvarchar(n)` dihitung n/2 karakter, dan `varchar` hanya diterima dengan collation UTF-8 (n/4). `datetime` dibaca sebagai TIMESTAMP(2), karena presisinya 1/300 detik.
@@ -405,6 +405,26 @@ Temuan:
      - PostgreSQL → SQL Server dengan `write_mode: ordered` dan `max_buffered_rows: 300` (spill), termasuk key yang dihapus lalu dimasukkan lagi dalam satu transaksi. `validate` menolak target yang memotong decimal, nvarchar, offset waktu, dan varchar non-UTF-8, serta `foreign_keys: ignore`.
      - Restore sesudah cleanup dengan retention 1 menit berhenti dengan exit 4.
    - Kolom baru di source SQL Server butuh capture instance baru. Dengan `schema_change: evolve`, pipeline berhenti dengan `SCHEMA_EVOLVED`, menambah kolom di tujuan, lalu melanjutkan (dijalankan di tutorial bagian 9.2).
+
+22. **Delete hilang bila checkpoint jatuh di tengah chunk snapshot.** Ditemukan saat regresi temuan 21. `ReplicationE2ETest` sekali gagal: target MySQL berisi 2 baris yang sudah dihapus di sumber, sedangkan target PostgreSQL dari sumber yang sama benar. Saat kill, target MySQL baru berisi 77 baris dari chunk pertama.
+   - Mekanisme (Flink CDC 3.4, dibaca dari kodenya):
+     1. `SourceReaderBase` memancarkan satu record per `pollNext`, dan checkpoint jatuh di antara panggilan itu. Baris chunk yang sudah dipancarkan ikut ter-commit di sink bersama checkpoint tersebut.
+     2. `IncrementalSourceReader.snapshotState` menyimpan chunk itu sebagai belum dibaca, karena high watermark-nya belum diproses. Sesudah restore, chunk dibaca ulang dengan watermark baru. Dengan `skipSnapshotBackfill`, HW = LW.
+     3. Baris yang dihapus di antara kedua pembacaan tidak ada di pembacaan kedua, dan delete-nya tidak diulang:
+        - PostgreSQL: stream mulai dari watermark chunk tertua (`HybridSplitAssigner.createStreamSplit`). Bila chunk yang dibaca ulang adalah chunk tertua, delete ada di bawah posisi awal stream.
+        - SQL Server: filter snapshot di stream reader juga membuang perubahan di bawah watermark chunk, untuk chunk mana pun.
+     4. Akibatnya baris itu tertinggal di target selamanya. Update tidak terpengaruh, karena pembacaan ulang membawa nilai barunya.
+   - Reproduksi yang pasti: `CdcEdgeCasesE2ETest.deleteAfterACheckpointInTheMiddleOfAChunk` dan varian SQL Server di `SqlServerE2ETest`.
+     - Satu chunk 150.000 baris, `max_buffered_rows: 500` supaya emisi berlangsung beberapa detik, dan checkpoint 1 detik.
+     - Pipeline di-kill begitu checkpoint pertama meng-commit baris. Sesudah itu baris yang sudah ada di target dihapus di sumber, sebagian lain di-update, lalu pipeline di-restore.
+     - Varian SQL Server menunggu Agent men-capture perubahan sebelum restore. Tanpa itu, watermark baru masih di bawah delete dan delete ikut terbaca.
+     - Tanpa perbaikan, kedua uji merah: PostgreSQL meng-commit 10.654 dari 150.000 baris dan 110 baris yang dihapus tertinggal; SQL Server meng-commit 28.738 baris dan tidak pernah konvergen.
+   - Perbaikan: `WholeChunkReader` di `cdc-common` membungkus reader kedua source.
+     - Baris snapshot ditahan sampai state reader menandai chunk asalnya selesai dibaca (`SnapshotSplit.isSnapshotReadFinished`), lalu semuanya dipancarkan dalam `pollNext` yang sama. Sejak titik itu checkpoint menyimpan chunk sebagai selesai, jadi chunk tidak pernah setengah ter-commit.
+     - Checkpoint sebelum titik itu menyimpan chunk sebagai belum dibaca, dan baris yang ditahan ikut hilang bersama task. Chunk dibaca ulang utuh sesudah restore.
+     - Bila sebuah checkpoint akan menyimpan chunk sebagai selesai sementara barisnya masih ditahan, checkpoint itu digagalkan. Ini jaring pengaman; dalam pemakaian normal tidak terjadi.
+     - Harganya: baris satu chunk dipegang dua kali (di fetcher Flink CDC dan di wrapper, paling banyak `chunk_size` baris per reader), dan sampai ke sink sedikit lebih lambat. Bentuk state tidak berubah, jadi checkpoint lama tetap bisa dipakai.
+   - Sesudah perbaikan, kedua uji hijau, dengan target berisi 150.000 dari 150.000 baris saat kill.
 
 ## Struktur repo
 

@@ -24,7 +24,7 @@ import org.apache.flink.api.connector.source.SourceEvent;
  * The enumerator is wrapped too: with a {@link SnapshotTracker} it hands the tracker the state of each checkpoint
  * once that checkpoint completes, and the restored state, and closing it releases what the job left in the job
  * manager. Every call is passed on unchanged. Readers release theirs when Flink releases the job's classloader
- * ({@link JobResources}).
+ * ({@link JobResources}). The reader hands on each snapshot chunk's rows at once ({@link WholeChunkReader}).
  */
 public final class MeteredSource<S extends SourceSplit, E> implements Source<ArusRecord, S, E>, ResultTypeQueryable<ArusRecord> {
     private static final long serialVersionUID = 1L;
@@ -55,7 +55,7 @@ public final class MeteredSource<S extends SourceSplit, E> implements Source<Aru
         resources.ensureDriver();
         context.getUserCodeClassLoader().registerReleaseHookIfAbsent(resources.hook(), resources::release);
         converter.open(context.metricGroup());
-        return source.createReader(context);
+        return new WholeChunkReader<>(source.createReader(context));
     }
 
     @Override

@@ -31,7 +31,9 @@ import org.apache.flink.cdc.connectors.sqlserver.source.dialect.SqlServerPooledD
  *
  * Positions compare by commit LSN, so the snapshot filter of Flink CDC's stream reader is right here, unlike with
  * PostgreSQL (defect M1.4 no. 1): a change committed after a chunk was read has a commit LSN above that chunk's
- * watermark, which was read before the chunk.
+ * watermark, which was read before the chunk. The filter assumes the target holds no rows of a chunk read again
+ * after a restore beyond what the new read gives; {@code WholeChunkReader} keeps a checkpoint from committing part of
+ * a chunk (roadmap M1.5 finding 22).
  */
 final class CheckingDialect extends SqlServerDialect {
     private static final long serialVersionUID = 1L;
