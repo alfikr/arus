@@ -687,6 +687,9 @@ deploy.checkpoints=file:///tmp/arus-flink/toko/checkpoints
 savepoints=file:///tmp/arus-flink/toko/savepoints
 run.metrics-port=9249
 run.events=events.jsonl
+# run dan deploy: restart beruntun sebelum job berhenti, dan detik tanpa gagal sebelum hitungannya mulai dari nol
+restart-attempts=10
+restart-reset-after=600
 # default setelan connector per id plugin; pipeline yang menulis kuncinya tetap menang
 connector.arus.jdbc.max_buffered_rows=50000
 connector.arus.cdc-postgres.slot.warn_lag_mb=1024
@@ -812,6 +815,8 @@ Lakukan hal yang sama untuk `arus_toko_mysql`. Sesudahnya `arus monitor pipeline
 - **`TRUNCATE` di sumber.** Tutorial ini tidak mendengar `truncate`, jadi `TRUNCATE` di sumber dibuang di source (hanya dihitung di metrik `cdc_skipped_total`) dan tujuan tetap berisi. Tambahkan `truncate` ke `operations`: dengan bawaan `on_truncate: fail` pipeline berhenti dengan `TRUNCATED` (exit code 5), dengan `delete` baris tujuan ikut dihapus (butuh parallelism sink 1).
 - **Tabel besar.** `chunk_size` (bawaan 8096 baris) menentukan besar satu potongan snapshot. Buffer sink dibatasi `max_buffered_rows`, dan kelebihannya di-spill ke `spill_table` di tujuan sampai checkpoint selesai. Hasil uji beban ada di [roadmap.md](roadmap.md) M1.5.
 - **Constraint di tujuan.** Foreign key dan UNIQUE selain primary key disebut `validate` dan `probe`. Kombinasi yang pasti gagal adalah galat.
+- **Gangguan dan retry.** Galat sementara di sink (koneksi putus, deadlock, lock timeout, failover) dicoba ulang di committer: 5 kali dengan jeda 1, 2, 4, 8, dan 16 detik, tanpa me-restart job. Kalau masih gagal, atau galatnya dari source (database sumber mati, koneksi replikasi putus), Flink me-restart job dari checkpoint terakhir dengan jeda yang naik dari 2 detik sampai `restart-max-backoff` (bawaan 120). Job baru berhenti sesudah `restart-attempts` (bawaan 10) kali gagal beruntun. Job yang sudah berjalan `restart-reset-after` detik (bawaan 600) tanpa gagal memulai hitungannya dari nol, jadi gangguan pendek yang berjauhan tidak menumpuk. Setiap restart muncul sebagai event `arus.job.restarted` saat `run`, dan `arus status` keluar dengan 10 bila ada job yang sedang atau baru saja restart.
+- **Tujuan menolak data.** Galat data seperti constraint, panjang kolom, atau tipe dicoba ulang 2 kali. Percobaan ulang ini menolong kalau penolakannya hanya soal urutan antar subtask sink, misalnya nilai UNIQUE yang dilepas di subtask lain. Kalau tetap ditolak, pipeline berhenti dengan `REJECTED` (exit code 6) tanpa restart, karena restart hanya akan gagal dengan cara yang sama. Pesannya menyebut tabel dan constraint, bukan nilainya. Perubahan itu tetap tersimpan di checkpoint terakhir: perbaiki tujuan (atau pipeline, di versi baru), lalu `run --restore latest` akan menulisnya lagi.
 - **Field sensitif.** `protect` di source mengenkripsi kolom sebelum masuk ke Flink, dan `decrypt` di sink membukanya kembali. Kuncinya dibuat dengan `arus keygen` (spesifikasi §5.10).
 
 Exit code CLI:
@@ -824,7 +829,8 @@ Exit code CLI:
 | 3 | `SCHEMA_CHANGED` |
 | 4 | `SOURCE_LOST` |
 | 5 | `TRUNCATED` |
-| 10, 11 | `monitor`: WARN, CRITICAL |
+| 6 | `REJECTED`: tujuan menolak perubahan |
+| 10, 11 | `monitor`: WARN, CRITICAL; `status`: 10 bila ada job yang sedang atau baru saja restart |
 
 ## 14. Masalah umum
 
@@ -835,6 +841,8 @@ Exit code CLI:
 | `column X is missing in T` | tabel tujuan belum mengikuti sumber | tambahkan kolomnya di tujuan, atau `schema_change: evolve` |
 | `... does not fit ... without losing information` | tipe tujuan lebih sempit | perlebar tipe tujuan, atau `schema_cast` |
 | `target table T does not exist` | Arus tidak membuat tabel tujuan | buat tabelnya |
+| `REJECTED: writing N changes failed: SQLState ... constraint X` | tujuan punya constraint atau kolom yang lebih sempit dari sumber | perbaiki tujuan, lalu `run --restore latest` |
+| `trying again in ... ms` di log | koneksi atau lock di tujuan bermasalah sesaat | tidak perlu apa-apa bila berhenti sendiri; kalau terus muncul, periksa database tujuan |
 | job cluster `RESTARTING`, `Secrets.resolve` di exception | secret tidak ada di task manager | lihat bagian 11 |
 | `Cannot find checkpoint or savepoint file/directory` saat deploy | path restore hanya ada di mesin lokal | taruh di storage yang terlihat oleh cluster |
 | `mkdir: Permission denied` di `/tmp/arus-flink/...` | folder dibuat container Flink (user lain) | buat foldernya sendiri dulu dan `chmod 777` |
