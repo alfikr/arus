@@ -81,9 +81,9 @@ final class Drivers {
     static Connection connect(String url, Properties p) throws SQLException {
         Driver d = url.startsWith("jdbc:postgresql:") ? POSTGRES : url.startsWith("jdbc:mysql:") ? MySql.DRIVER
                 : url.startsWith("jdbc:sqlserver:") ? SqlServer.DRIVER : null;
-        if (d == null) throw new SQLException("no driver for this URL (postgresql, mysql and sqlserver are supported)", "08001");
+        if (d == null) throw new SQLException("no driver for this URL (postgresql, mysql and sqlserver are supported)", "0A000");
         Connection c = d.connect(url, p);
-        if (c == null) throw new SQLException("the driver does not accept this URL", "08001");
+        if (c == null) throw new SQLException("the driver does not accept this URL", "0A000");
         return c;
     }
 }

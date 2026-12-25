@@ -111,8 +111,12 @@ final class JdbcCommitter implements Committer<Changes> {
 
     /** Tries after a transient failure, before the job is failed over: waits 1, 2, 4, 8, 16 s (31 s in all). */
     static final int TRANSIENT_RETRIES = 5;
-    /** Tries after the target refused data, before the pipeline stops with REJECTED: waits 1, 2 s. */
-    static final int DATA_RETRIES = 2;
+    /**
+     * Tries after the target refused data, before the pipeline stops with REJECTED: waits 1, 2, 4, 8, 16 s, as long as
+     * the committer of another sink subtask may spend on its own transient retries before it commits what this one
+     * waits for (a UNIQUE value it frees, a parent row).
+     */
+    static final int DATA_RETRIES = 5;
     /** First wait in millis; tests make it shorter. */
     long retryBackoffMs = 1000;
 
@@ -122,8 +126,8 @@ final class JdbcCommitter implements Committer<Changes> {
      * <ul>
      * <li>transient (connection, lock, deadlock, failover): {@value #TRANSIENT_RETRIES} more tries, then the job fails
      *     over and Flink restarts it (its restarts start over once it runs long enough without failing);
-     * <li>data refused by the target: {@value #DATA_RETRIES} more tries (a UNIQUE value that another sink subtask
-     *     frees may pass the second time), then {@link PipelineStop.Status#REJECTED}: a restart would fail the same
+     * <li>data refused by the target: {@value #DATA_RETRIES} more tries (a UNIQUE value or a parent row that another
+     *     sink subtask commits may pass on a later try), then {@link PipelineStop.Status#REJECTED}: a restart would fail the same
      *     way. The changes stay in the checkpoint for a restore once the target is fixed;
      * <li>anything else: the job fails over at once, as before.
      * </ul>
@@ -133,7 +137,7 @@ final class JdbcCommitter implements Committer<Changes> {
         retrying(() -> apply(changes), retryBackoffMs, (f, wait, attempt, allowed) -> {
             retried.computeIfAbsent(f.reason, x -> metrics.addGroup("reason", x).counter("arus_sink_retries_total")).inc();
             LOG.warn("{}; trying again in {} ms ({} of {})", f.getMessage(), wait, attempt, allowed);
-        });
+        }, f -> rejected.computeIfAbsent(f.reason, x -> metrics.addGroup("reason", x).counter("arus_sink_rejected_total")).inc());
     }
 
     interface Write { void run() throws IOException; }
@@ -141,6 +145,12 @@ final class JdbcCommitter implements Committer<Changes> {
     interface OnRetry { void retrying(WriteFailed f, long waitMs, int attempt, int allowed); }
 
     static void retrying(Write write, long backoffMs, OnRetry onRetry) throws IOException, InterruptedException {
+        retrying(write, backoffMs, onRetry, f -> {});
+    }
+
+    /** {@code onGiveUp}: the failure that ends the tries ({@code arus_sink_rejected_total}); a retried one is not counted. */
+    static void retrying(Write write, long backoffMs, OnRetry onRetry, java.util.function.Consumer<WriteFailed> onGiveUp)
+            throws IOException, InterruptedException {
         for (int attempt = 0; ; attempt++) {
             try {
                 write.run();
@@ -152,6 +162,7 @@ final class JdbcCommitter implements Committer<Changes> {
                     case OTHER -> 0;
                 };
                 if (attempt >= allowed) {
+                    onGiveUp.accept(f);
                     if (f.kind == SqlErrors.Kind.DATA) throw new PipelineStop(PipelineStop.Status.REJECTED, null, f.getMessage()
                             + (attempt > 0 ? " (" + (attempt + 1) + " tries)" : ""));
                     throw f;
@@ -241,7 +252,6 @@ final class JdbcCommitter implements Committer<Changes> {
             rollbackQuietly();
             java.sql.SQLException root = SqlErrors.root(e);
             String reason = SqlErrors.reason(root);
-            rejected.computeIfAbsent(reason, x -> metrics.addGroup("reason", x).counter("arus_sink_rejected_total")).inc();
             // Retried by applyRetrying; else the job fails over, and the committable is restored with the checkpoint
             // and committed again (spec §5.5).
             // Not chained to e: database messages quote row values, which may be decrypted fields (spec §5.10).
@@ -484,7 +494,8 @@ final class JdbcCommitter implements Committer<Changes> {
         try {
             return c.prepareStatement(sql);
         } catch (SQLException e) {
-            throw new IllegalStateException(SqlErrors.describe(e));
+            // chained so that SqlErrors finds the SQLState; apply does not pass the chain on
+            throw new IllegalStateException(SqlErrors.describe(e), e);
         }
     }
 

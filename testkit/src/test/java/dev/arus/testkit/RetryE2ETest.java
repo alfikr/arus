@@ -184,7 +184,7 @@ class RetryE2ETest {
     }
 
     /**
-     * A change that a CHECK constraint only the target has refuses: after three tries the pipeline stops with
+     * A change that a CHECK constraint only the target has refuses: after six tries (31 s) the pipeline stops with
      * REJECTED (exit code 6) instead of restarting; the message names the constraint, not the value. Once the
      * constraint is dropped, {@code run --restore latest} writes the change from the checkpoint.
      */
@@ -200,11 +200,11 @@ class RetryE2ETest {
         try {
             waitFor(() -> same(t), Duration.ofSeconds(120), "snapshot of " + t, log);
             sql("rt_src", "INSERT INTO " + t + " VALUES (101, 'secret-long-value')", "INSERT INTO " + t + " VALUES (102, 'ok')");
-            assertTrue(p.waitFor(90, TimeUnit.SECONDS), "the pipeline did not stop\n" + Files.readString(log));
+            assertTrue(p.waitFor(120, TimeUnit.SECONDS), "the pipeline did not stop\n" + Files.readString(log));
             String out = Files.readString(log);
             assertEquals(6, p.exitValue(), out);
             assertTrue(java.util.regex.Pattern.compile("arus: pipeline stopped: REJECTED: writing \\d+ changes failed: "
-                    + "SQLState 23514 \\(check_violation\\), table public\\.refused, constraint short_v \\(3 tries\\)")
+                    + "SQLState 23514 \\(check_violation\\), table public\\.refused, constraint short_v \\(6 tries\\)")
                     .matcher(out).find(), out);
             assertFalse(out.contains("secret-long-value"), "the refused value is in the log");
             assertFalse(out.contains("to RESTARTING"), "the job restarted\n" + out);
