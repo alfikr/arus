@@ -33,19 +33,31 @@ public final class MeteredSource<S extends SourceSplit, E> implements Source<Aru
     private final RecordConverter converter;
     private final SnapshotTracker tracker;
     private final JobResources resources;
+    private final SourceFailures failures;
 
     private MeteredSource(Source<ArusRecord, S, E> source, RecordConverter converter, SnapshotTracker tracker,
-                          JobResources resources) {
+                          JobResources resources, SourceFailures failures) {
         this.source = source;
         this.converter = converter;
         this.tracker = tracker;
         this.resources = resources;
+        this.failures = failures;
     }
 
     /** @param tracker null without a snapshot */
     public static <S extends SourceSplit, E> MeteredSource<S, E> wrap(Source<ArusRecord, S, E> source, RecordConverter converter,
                                                                       SnapshotTracker tracker, JobResources resources) {
-        return new MeteredSource<>(source, converter, tracker, resources);
+        return wrap(source, converter, tracker, resources, SourceFailures.NONE);
+    }
+
+    /**
+     * @param tracker null without a snapshot
+     * @param failures which failures of the reader stop the pipeline instead of restarting it
+     */
+    public static <S extends SourceSplit, E> MeteredSource<S, E> wrap(Source<ArusRecord, S, E> source, RecordConverter converter,
+                                                                      SnapshotTracker tracker, JobResources resources,
+                                                                      SourceFailures failures) {
+        return new MeteredSource<>(source, converter, tracker, resources, failures);
     }
 
     @Override public Boundedness getBoundedness() { return source.getBoundedness(); }
@@ -55,7 +67,7 @@ public final class MeteredSource<S extends SourceSplit, E> implements Source<Aru
         resources.ensureDriver();
         context.getUserCodeClassLoader().registerReleaseHookIfAbsent(resources.hook(), resources::release);
         converter.open(context.metricGroup());
-        return new WholeChunkReader<>(source.createReader(context));
+        return new WholeChunkReader<>(source.createReader(context), failures);
     }
 
     @Override

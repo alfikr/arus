@@ -310,7 +310,8 @@ public final class PostgresCdcPlugin implements SourcePlugin {
         PostgresIncrementalSource<ArusRecord> source = new PostgresIncrementalSource<>(f, converter, new PostgresOffsetFactory(),
                 new ReplayingDialect(f.create(0)));
         SnapshotTracker tracker = ops.contains("snapshot") ? new SnapshotTracker(tables, rowEstimates(c), chunkSize) : null;
-        return MeteredSource.wrap(source, converter, tracker, new JobRelease.Resources());
+        return MeteredSource.wrap(source, converter, tracker, new JobRelease.Resources(),
+                new PublicationFailures(slot, publicationName(c)));
     }
 
     /**
