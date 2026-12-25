@@ -19,13 +19,13 @@ record Spill(String table, String create, String insert, String count, String se
         String t = d.table(table);
         String batch = d.quote("batch"), seq = d.quote("seq"), at = d.quote("created_at"), data = d.quote("data");
         return new Spill(table,
-                "CREATE TABLE IF NOT EXISTS " + t + " (" + batch + " varchar(36) NOT NULL, " + seq + " integer NOT NULL, "
-                        + at + " bigint NOT NULL, " + data + " " + (d == Dialect.MYSQL ? "longblob" : "bytea") + " NOT NULL, "
-                        + "PRIMARY KEY (" + batch + ", " + seq + "))",
+                d.createIfAbsent(table, batch + " varchar(36) NOT NULL, " + seq + " integer NOT NULL, "
+                        + at + " bigint NOT NULL, " + data + " " + d.bytesType() + " NOT NULL, "
+                        + "PRIMARY KEY (" + batch + ", " + seq + ")"),
                 "INSERT INTO " + t + " (" + batch + ", " + seq + ", " + at + ", " + data + ") VALUES (?, ?, ?, ?)",
                 "SELECT count(*) FROM " + t + " WHERE " + batch + " = ?",
-                "SELECT " + seq + ", " + data + " FROM " + t + " WHERE " + batch + " = ? AND " + seq + " >= ? ORDER BY " + seq
-                        + " LIMIT ?",
+                d.limit("SELECT " + seq + ", " + data + " FROM " + t + " WHERE " + batch + " = ? AND " + seq + " >= ? ORDER BY "
+                        + seq, "?"),
                 "DELETE FROM " + t + " WHERE " + batch + " = ?",
                 "DELETE FROM " + t + " WHERE " + at + " < ?");
     }

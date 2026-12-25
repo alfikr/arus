@@ -35,8 +35,8 @@ import org.apache.flink.util.SerializedThrowable;
  * arus plugin install &lt;jar&gt; [--plugins DIR]
  * arus keygen                  key secret for protect.key (spec §5.10), on stdout
  * </pre>
- * Exit codes: 0 ok, 1 invalid pipeline or failed job, 2 usage, 3 SCHEMA_CHANGED, 4 SOURCE_LOST, 5 TRUNCATED; {@code monitor}
- * also 10 for WARN and 11 for CRITICAL. {@code probe} ends with 1 when a check fails or the pipeline has an error,
+ * Exit codes: 0 ok, 1 invalid pipeline or failed job, 2 usage, 3 SCHEMA_CHANGED, 4 SOURCE_LOST, 5 TRUNCATED,
+ * 6 REJECTED; {@code monitor} also 10 for WARN and 11 for CRITICAL, {@code status} 10 when a job restarts. {@code probe} ends with 1 when a check fails or the pipeline has an error,
  * e.g. a connector that is not installed or an unknown key. {@code monitor} ends with 1 when it could not check: a
  * connector that is not installed, an error in the source's config, or a check that failed, e.g. an unreachable
  * database.
@@ -110,8 +110,9 @@ public final class Main {
                 + "       arus run <pipeline.yaml> [--catalog FILE] [--checkpoints DIR] [--restore PATH|latest] [--parallelism N]\n"
                 + "                [--metrics-port N] [--monitor-interval SECONDS] [--events FILE]\n"
                 + "                [--progress-interval SECONDS] [--progress-step PERCENT]\n"
+                + "                [--restart-attempts N] [--restart-max-backoff SECONDS] [--restart-reset-after SECONDS]\n"
                 + "       arus deploy <pipeline.yaml> --flink URL --checkpoints URI [--savepoints URI] [--restore PATH]\n"
-                + "                [--allow-non-restored-state] [--parallelism N] [--catalog FILE]\n"
+                + "                [--allow-non-restored-state] [--parallelism N] [--catalog FILE] [--restart-...]\n"
                 + "       arus stop <pipeline.yaml> --flink URL [--savepoints URI]\n"
                 + "       arus status --flink URL\n"
                 + "       arus plugins [--plugins DIR]\n"
@@ -197,7 +198,7 @@ public final class Main {
         return 0;
     }
 
-    static final int SCHEMA_CHANGED = 3, SOURCE_LOST = 4, TRUNCATED = 5, MONITOR_WARN = 10, MONITOR_CRITICAL = 11;
+    static final int SCHEMA_CHANGED = 3, SOURCE_LOST = 4, TRUNCATED = 5, REJECTED = 6, MONITOR_WARN = 10, MONITOR_CRITICAL = 11;
 
     static int probe(String[] args) throws IOException {
         PipelineDef def = PipelineDef.load(Path.of(arg(args, 1)));
@@ -263,16 +264,50 @@ public final class Main {
                 def.source(), def.sink(), def.nodes());
     }
 
+    /**
+     * Restarts of a job after a failure, Flink's {@code exponential-delay}: the first after 2 s, each next one twice as
+     * late up to {@code maxBackoff}. A job that runs {@code resetAfter} without failing starts over, with the delay and
+     * the count of attempts; so short outages days apart do not add up, and only {@code attempts} failures in a row
+     * end the job. Failures that a restart cannot help ({@link PipelineStop}) end it at once.
+     */
+    record Restarts(int attempts, long maxBackoffSeconds, long resetAfterSeconds) {
+        static final Restarts DEFAULT = new Restarts(10, 120, 600);
+
+        static Restarts of(String[] args) {
+            Restarts r = new Restarts(
+                    Integer.parseInt(opt(args, "--restart-attempts", String.valueOf(DEFAULT.attempts))),
+                    Long.parseLong(opt(args, "--restart-max-backoff", String.valueOf(DEFAULT.maxBackoffSeconds))),
+                    Long.parseLong(opt(args, "--restart-reset-after", String.valueOf(DEFAULT.resetAfterSeconds))));
+            if (r.attempts < 0) throw new IllegalArgumentException("--restart-attempts must not be negative");
+            if (r.maxBackoffSeconds < 2) throw new IllegalArgumentException("--restart-max-backoff must be at least 2 seconds");
+            if (r.resetAfterSeconds <= r.maxBackoffSeconds)
+                throw new IllegalArgumentException("--restart-reset-after must be longer than --restart-max-backoff");
+            return r;
+        }
+
+        void apply(Configuration conf) {
+            if (attempts == 0) {
+                conf.setString("restart-strategy.type", "none");
+                return;
+            }
+            conf.setString("restart-strategy.type", "exponential-delay");
+            conf.setString("restart-strategy.exponential-delay.initial-backoff", "2s");
+            conf.setString("restart-strategy.exponential-delay.backoff-multiplier", "2.0");
+            conf.setString("restart-strategy.exponential-delay.max-backoff", maxBackoffSeconds + "s");
+            conf.setString("restart-strategy.exponential-delay.reset-backoff-threshold", resetAfterSeconds + "s");
+            conf.setString("restart-strategy.exponential-delay.jitter-factor", "0.1");
+            conf.setString("restart-strategy.exponential-delay.attempts-before-reset-backoff", String.valueOf(attempts));
+        }
+    }
+
     /** Checkpointing and restarts of a pipeline's job, the same locally and on a cluster. */
-    static void jobConfig(Configuration conf, PipelineDef def, String checkpointsUri) {
+    static void jobConfig(Configuration conf, PipelineDef def, String checkpointsUri, Restarts restarts) {
         conf.setString("execution.checkpointing.interval", def.runtime().checkpointInterval().toMillis() + "ms");
         conf.setString("execution.checkpointing.externalized-checkpoint-retention", "RETAIN_ON_CANCELLATION");
         conf.setString("execution.checkpointing.num-retained", "3");
         conf.setString("state.checkpoints.dir", checkpointsUri);
         conf.setString("parallelism.default", String.valueOf(def.runtime().parallelism()));
-        conf.setString("restart-strategy.type", "fixed-delay");
-        conf.setString("restart-strategy.fixed-delay.attempts", "5");
-        conf.setString("restart-strategy.fixed-delay.delay", "2s");
+        restarts.apply(conf);
     }
 
     static String rootMessage(Throwable e) {
@@ -322,7 +357,7 @@ public final class Main {
             Configuration conf = new Configuration();
             // per process, so what a killed process leaves (Flink's RPC jar) is removed by the next run (RunTmp)
             conf.setString("io.tmp.dirs", tmp.toString());
-            jobConfig(conf, def, checkpoints.toUri().toString());
+            jobConfig(conf, def, checkpoints.toUri().toString(), Restarts.of(args));
             conf.setString("taskmanager.numberOfTaskSlots", String.valueOf(Math.max(4, def.runtime().parallelism() + 1)));
             if (metricsPort != null) {
                 conf.setString("metrics.reporter.prom.factory.class", "org.apache.flink.metrics.prometheus.PrometheusReporterFactory");
@@ -351,6 +386,8 @@ public final class Main {
             SnapshotWatch snapshot = new SnapshotWatch("http://127.0.0.1:" + restPort, job.getJobID().toString(),
                     c.schema().tables().stream().map(t -> t.name()).toList(), progressEvery, progressStep, events);
             snapshot.start();
+            RestartWatch restarts = new RestartWatch("http://127.0.0.1:" + restPort, job.getJobID().toString(), 2000, events);
+            restarts.start();
             PipelineStop stop;
             try {
                 job.getJobExecutionResult().get();
@@ -365,6 +402,7 @@ public final class Main {
             } finally {
                 watch.close();
                 snapshot.close();
+                restarts.close();
                 Runtime.getRuntime().removeShutdownHook(hook);
             }
             System.err.println("arus: pipeline stopped: " + stop.getMessage());
@@ -375,6 +413,12 @@ public final class Main {
                     return SCHEMA_CHANGED;
                 }
                 case SOURCE_LOST -> { return SOURCE_LOST; }
+                case REJECTED -> {
+                    System.err.println("arus: the changes are kept in the last checkpoint; fix the target (or the pipeline in "
+                            + "a new version) and restore it from the last checkpoint (run --restore latest), which writes "
+                            + "them again");
+                    return REJECTED;
+                }
                 case TRUNCATED -> {
                     System.err.println("arus: the target still holds the table's rows; decide with the sink's on_truncate "
                             + "(delete or ignore) in a new pipeline version and restore it from the last checkpoint "

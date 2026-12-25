@@ -25,6 +25,8 @@ import java.util.TreeSet;
  * run.metrics-port=9249
  * run.events=/var/log/arus/events.jsonl
  * run.progress-step=5
+ * restart-attempts=10                          # run and deploy: failures in a row before the job ends
+ * restart-reset-after=600                      # seconds without a failure after which the count starts over
  *
  * # defaults of a connector's settings, by plugin id; nested keys with dots
  * connector.arus.jdbc.max_buffered_rows=50000
@@ -45,7 +47,8 @@ import java.util.TreeSet;
 final class ArusProperties {
     /** Options that may be set in the file; per-run ones ({@code --restore}, {@code --catalog} ...) only on the line. */
     static final Set<String> OPTIONS = Set.of("plugins", "flink", "checkpoints", "savepoints", "parallelism", "metrics-port",
-            "monitor-interval", "events", "progress-interval", "progress-step", "catalog");
+            "monitor-interval", "events", "progress-interval", "progress-step", "catalog", "restart-attempts", "restart-max-backoff",
+            "restart-reset-after");
     static final Set<String> COMMANDS = Set.of("validate", "probe", "monitor", "run", "deploy", "stop", "status", "plugins", "plugin");
     static final String CONNECTOR = "connector.";
 

@@ -1,5 +1,8 @@
 package dev.arus.connector.cdc.postgres;
 
+import dev.arus.connector.cdc.common.SnapshotProgress;
+import dev.arus.connector.cdc.common.SnapshotTracker;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;

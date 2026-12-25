@@ -37,10 +37,13 @@ final class TargetCatalog {
 
     private TargetCatalog() {}
 
-    /** {@code schema.table}, with the connection's default schema (PostgreSQL: public, MySQL: the database) if none. */
+    /**
+     * {@code schema.table}, with the connection's default schema (PostgreSQL: public, MySQL: the database, SQL Server:
+     * the user's default schema, usually dbo) if none.
+     */
     static String qualified(Connection conn, Dialect d, String schemaDotTable) throws SQLException {
         if (schemaDotTable.indexOf('.') >= 0) return schemaDotTable;
-        return (d == Dialect.MYSQL ? conn.getCatalog() : "public") + "." + schemaDotTable;
+        return d.defaultSchema(conn) + "." + schemaDotTable;
     }
 
     /**
@@ -53,7 +56,7 @@ final class TargetCatalog {
         String q = qualified(conn, d, schemaDotTable);
         int dot = q.indexOf('.');
         String schema = q.substring(0, dot), table = q.substring(dot + 1);
-        String cat = d == Dialect.MYSQL ? schema : null, sch = d == Dialect.MYSQL ? null : schema;
+        String cat = d.schemaIsCatalog() ? schema : null, sch = d.schemaIsCatalog() ? null : schema;
         DatabaseMetaData md = conn.getMetaData();
 
         Set<String> deferredUniques = new HashSet<>();
@@ -91,7 +94,7 @@ final class TargetCatalog {
         try (ResultSet rs = md.getImportedKeys(cat, sch, table)) {
             while (rs.next()) {
                 String name = rs.getString("FK_NAME");
-                String parent = (d == Dialect.MYSQL ? rs.getString("PKTABLE_CAT") : rs.getString("PKTABLE_SCHEM")) + "."
+                String parent = (d.schemaIsCatalog() ? rs.getString("PKTABLE_CAT") : rs.getString("PKTABLE_SCHEM")) + "."
                         + rs.getString("PKTABLE_NAME");
                 boolean deferred = rs.getShort("DEFERRABILITY") == DatabaseMetaData.importedKeyInitiallyDeferred;
                 fks.putIfAbsent(name, new ForeignKey(name, List.of(), parent, deferred));
@@ -105,7 +108,7 @@ final class TargetCatalog {
         Map<String, Referrer> refs = new TreeMap<>();
         try (ResultSet rs = md.getExportedKeys(cat, sch, table)) {
             while (rs.next()) {
-                String child = (d == Dialect.MYSQL ? rs.getString("FKTABLE_CAT") : rs.getString("FKTABLE_SCHEM")) + "."
+                String child = (d.schemaIsCatalog() ? rs.getString("FKTABLE_CAT") : rs.getString("FKTABLE_SCHEM")) + "."
                         + rs.getString("FKTABLE_NAME");
                 short rule = rs.getShort("DELETE_RULE");
                 boolean yields = rule == DatabaseMetaData.importedKeyCascade || rule == DatabaseMetaData.importedKeySetNull
@@ -123,7 +126,7 @@ final class TargetCatalog {
     /** Null when the table does not exist. */
     static Table read(Connection conn, Dialect d, String schemaDotTable) throws SQLException {
         int dot = schemaDotTable.indexOf('.');
-        String schema = dot < 0 ? (d == Dialect.MYSQL ? conn.getCatalog() : "public") : schemaDotTable.substring(0, dot);
+        String schema = dot < 0 ? d.defaultSchema(conn) : schemaDotTable.substring(0, dot);
         String table = dot < 0 ? schemaDotTable : schemaDotTable.substring(dot + 1);
         Map<String, Column> cols = new LinkedHashMap<>();
         List<String> unsupported = new ArrayList<>();

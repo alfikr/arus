@@ -5,6 +5,7 @@ import static dev.arus.testkit.ReplicationE2ETest.arus;
 import static dev.arus.testkit.ReplicationE2ETest.compare;
 import static dev.arus.testkit.ReplicationE2ETest.pg;
 import static dev.arus.testkit.ReplicationE2ETest.rows;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -211,6 +212,73 @@ class CdcEdgeCasesE2ETest {
             }
         } finally {
             p.destroyForcibly().waitFor();
+        }
+    }
+
+    /**
+     * A checkpoint in the middle of a snapshot chunk (roadmap M1.5 finding 22). The chunk is large and the sink spills
+     * every 500 rows, so its rows reach the sink over seconds and a checkpoint falls among them. The pipeline is killed
+     * as soon as a checkpoint has committed rows, rows the target holds are deleted at the source, and the pipeline is
+     * restored. Flink CDC reads an unfinished chunk again, with new watermarks, and the stream starts at the oldest
+     * chunk's: the deletes are below it. Rows of the chunk committed before the kill must not survive.
+     */
+    @Test
+    void deleteAfterACheckpointInTheMiddleOfAChunk() throws Exception {
+        String table = "ec_half";
+        int n = 150_000;
+        for (String db : List.of("ec_src", "ec_dst"))
+            sql(db, "CREATE TABLE public." + table + " (id bigint PRIMARY KEY, v int NOT NULL, pad text NOT NULL)");
+        sql("ec_src", "INSERT INTO " + table + " SELECT g, 0, repeat('x', 40) FROM generate_series(1, " + n + ") g", "ANALYZE " + table);
+        Path f = work.resolve("ec-half.yaml");
+        Files.writeString(f, """
+                pipeline: ec-half@1
+                runtime: { parallelism: 1, checkpoint_interval: 1s }
+                source:
+                  id: source
+                  type: cdc
+                  connector: arus.cdc-postgres@0.1.0
+                  hostname: 127.0.0.1
+                  port: 55510
+                  database: ec_src
+                  username: arus
+                  password: ${env:E2E_DB_PASSWORD}
+                  tables: [public.ec_half]
+                  snapshot: { mode: initial }
+                  slot: { name: arus_ec_half }
+                  chunk_size: 200000
+                sink:
+                  id: sink
+                  type: jdbc
+                  connector: arus.jdbc@0.1.0
+                  url: jdbc:postgresql://127.0.0.1:55510/ec_dst
+                  username: arus
+                  password: ${env:E2E_DB_PASSWORD}
+                  max_buffered_rows: 500
+                """);
+        Path log = work.resolve("ec-half.log"), chk = work.resolve("chk-half");
+        Process p = arus(log, "run", f.toString(), "--checkpoints", chk.toString());
+        long committed;
+        try {
+            long end = System.nanoTime() + Duration.ofSeconds(180).toNanos();
+            while (System.nanoTime() < end && !(ReplicationE2ETest.hasCheckpoint(chk) && countIn("ec_dst", table) > 0)) Thread.sleep(50);
+        } finally {
+            p.destroyForcibly().waitFor();
+        }
+        committed = countIn("ec_dst", table);
+        assertTrue(committed > 0, "no committed rows\n" + Files.readString(log));
+        System.out.printf("killed -9 with %d of %d rows of the chunk committed%n", committed, n);
+        assertEquals(n, committed, "a checkpoint committed part of a chunk");   // the chunk's rows go out together
+        // delete rows the target holds: the first ones and some spread over what is there
+        sql("ec_src", "DELETE FROM " + table + " WHERE id IN (SELECT id FROM generate_series(1, " + n + ") id WHERE id % 97 = 1 "
+                + "AND id <= " + committed + ")");
+        sql("ec_src", "UPDATE " + table + " SET v = 1 WHERE id % 89 = 0");
+        Process q = arus(log, "run", f.toString(), "--checkpoints", chk.toString(), "--restore", "latest");
+        try {
+            String query = "SELECT id, v FROM public." + table + " ORDER BY id";
+            List<String> diff = converge(q, query, Duration.ofSeconds(180));
+            assertTrue(diff.isEmpty() && q.isAlive(), diff + "\n" + Files.readString(log));
+        } finally {
+            q.destroyForcibly().waitFor();
         }
     }
 

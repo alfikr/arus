@@ -196,7 +196,7 @@ final class Cluster {
 
             Configuration conf = new Configuration(rest);
             conf.setString("execution.target", "remote");
-            Main.jobConfig(conf, def, checkpoints);
+            Main.jobConfig(conf, def, checkpoints, Main.Restarts.of(args));
             conf.setString("execution.checkpointing.savepoint-dir", savepoints);
             // the REST stop reads savepoint-dir from the cluster's configuration, not the job's; arus stop finds it here
             conf.set(PipelineOptions.GLOBAL_JOB_PARAMETERS, java.util.Map.of(SAVEPOINTS, savepoints));
@@ -279,14 +279,33 @@ final class Cluster {
         return dir.isTextual() ? dir.asText() : null;
     }
 
+    /**
+     * The cluster's jobs, newest first, with snapshot progress and restarts. Ends with 10 (WARN) when a job is
+     * restarting, or failed within {@code --restart-reset-after}: its restarts count towards the job's end.
+     */
     static int status(String[] args) throws Exception {
+        long resetAfter = Main.Restarts.of(args).resetAfterSeconds() * 1000;
+        int code = 0;
         try (RestClusterClient<StandaloneClusterId> client = client(rest(args))) {
             Collection<JobStatusMessage> jobs = client.listJobs().get(30, TimeUnit.SECONDS);
             for (JobStatusMessage j : jobs.stream().sorted((a, b) -> Long.compare(b.getStartTime(), a.getStartTime())).toList())
             {
                 System.out.printf("%-30s %s %-10s started %s%n", j.getJobName(), j.getJobId(), j.getJobState(),
                         java.time.Instant.ofEpochMilli(j.getStartTime()));
-                if (j.getJobState() != org.apache.flink.api.common.JobStatus.RUNNING) continue;
+                if (j.getJobState().isGloballyTerminalState()) continue;
+                if (j.getJobState() == JobStatus.RESTARTING) code = Main.MONITOR_WARN;
+                try {
+                    RestartWatch.Restarts r = RestartWatch.read(client.getWebInterfaceURL(), j.getJobId().toString());
+                    if (r.count() > 0) {
+                        boolean recent = System.currentTimeMillis() - r.lastFailure() < resetAfter;
+                        if (recent) code = Main.MONITOR_WARN;
+                        System.out.println("  " + (recent ? "WARN " : "") + "restarts " + r.count() + (r.lastFailure() == 0 ? ""
+                                : ", last failure " + java.time.Instant.ofEpochMilli(r.lastFailure()) + ": " + r.reason()));
+                    }
+                } catch (Exception e) {
+                    System.out.println("  restarts unavailable: " + e.getMessage());
+                }
+                if (j.getJobState() != JobStatus.RUNNING) continue;
                 try {
                     SnapshotWatch.Progress p = SnapshotWatch.read(client.getWebInterfaceURL(), j.getJobId().toString(), List.of());
                     if (p != null) System.out.println("  snapshot " + p.describe() + (p.tables().size() > 1 ? " " + p.tables() : ""));
@@ -294,7 +313,7 @@ final class Cluster {
                     System.out.println("  snapshot progress unavailable: " + e.getMessage());
                 }
             }
-            return 0;
+            return code;
         }
     }
 }

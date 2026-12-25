@@ -20,7 +20,8 @@ import java.util.stream.Collectors;
 import org.apache.flink.api.connector.sink2.Sink;
 
 /**
- * {@code arus.jdbc}: idempotent upsert into PostgreSQL or MySQL tables (spec §5.8).
+ * {@code arus.jdbc}: idempotent upsert into PostgreSQL, MySQL or SQL Server tables (spec §5.8). SQL Server URLs are
+ * {@code jdbc:sqlserver://host:1433;databaseName=shop;encrypt=true}; the upsert there is a MERGE.
  *
  * <pre>
  * sink:
@@ -71,6 +72,7 @@ import org.apache.flink.api.connector.sink2.Sink;
  * superuser or the SET privilege on that parameter (PostgreSQL 15), and also keeps the target's triggers and
  * cascading foreign key actions from firing for the sink's writes. The target then holds what the source holds,
  * in whatever order rows arrive; other sessions still see the constraints.
+ * SQL Server has no such session setting, so there it is refused.
  */
 public final class JdbcSinkPlugin implements SinkPlugin {
     static final String ID = "arus.jdbc";
@@ -112,8 +114,11 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         String bulk = c.string("bulk_write", null);
         if (bulk != null && !Set.of("copy", "batch").contains(bulk))
             p.add(Problem.error(path + ".bulk_write", "must be copy or batch"));
-        else if ("copy".equals(bulk) && c.string("url", "").startsWith("jdbc:mysql:"))
-            p.add(Problem.error(path + ".bulk_write", "copy needs PostgreSQL; MySQL writes with batch"));
+        else if ("copy".equals(bulk) && !c.string("url", "jdbc:postgresql:").startsWith("jdbc:postgresql:"))
+            p.add(Problem.error(path + ".bulk_write", "copy needs PostgreSQL; MySQL and SQL Server write with batch"));
+        if (foreignKeysIgnored(c) && c.string("url", "").startsWith("jdbc:sqlserver:"))
+            p.add(Problem.error(path + ".foreign_keys", "ignore is not supported on SQL Server: it has no session setting that "
+                    + "turns foreign key checks off (ALTER TABLE ... NOCHECK CONSTRAINT would turn them off for every session)"));
         if (c.integer("batch_size", 500) < 1) p.add(Problem.error(path + ".batch_size", "must be at least 1"));
         if (maxBuffered(c) < 0) p.add(Problem.error(path + ".max_buffered_rows", "must be 0 (no bound) or more"));
         else if (maxBuffered(c) == 0 && c.has("spill_table"))
@@ -154,11 +159,29 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                     continue;
                 }
                 constraintChecks(conn, d, target, t, c, checks);
-                if (d != Dialect.POSTGRES) {
+                if (d == Dialect.MYSQL) {
                     checks.add(new ProbeResult.Check("table " + target, true, "exists"));
                     continue;
                 }
                 List<String> missing = new ArrayList<>();
+                if (d == Dialect.SQLSERVER) {
+                    String q = d.table(TargetCatalog.qualified(conn, d, target));
+                    try (var ps = conn.prepareStatement("SELECT HAS_PERMS_BY_NAME(?, 'OBJECT', 'INSERT'), "
+                            + "HAS_PERMS_BY_NAME(?, 'OBJECT', 'UPDATE'), HAS_PERMS_BY_NAME(?, 'OBJECT', 'DELETE'), "
+                            + "HAS_PERMS_BY_NAME(?, 'OBJECT', 'ALTER')")) {
+                        for (int i = 1; i <= 4; i++) ps.setString(i, q);
+                        try (var rs = ps.executeQuery()) {
+                            rs.next();
+                            if (rs.getInt(1) != 1) missing.add("INSERT");
+                            if (rs.getInt(2) != 1) missing.add("UPDATE");
+                            if (rs.getInt(3) != 1 && !c.string("on_delete", "delete").equals("ignore")) missing.add("DELETE");
+                            if (evolve && rs.getInt(4) != 1) missing.add("ALTER (for schema_change: evolve)");
+                        }
+                    }
+                    checks.add(new ProbeResult.Check("table " + target, missing.isEmpty(),
+                            missing.isEmpty() ? "writable" : "missing " + missing));
+                    continue;
+                }
                 try (var ps = conn.prepareStatement("SELECT has_table_privilege(?::regclass, 'INSERT'), "
                         + "has_table_privilege(?::regclass, 'UPDATE'), has_table_privilege(?::regclass, 'DELETE'), "
                         + "pg_has_role((SELECT relowner FROM pg_class WHERE oid = ?::regclass), 'USAGE')")) {
@@ -200,7 +223,7 @@ public final class JdbcSinkPlugin implements SinkPlugin {
 
     /** The statement that turns foreign key checks off for the session; null when {@code foreign_keys: enforce}. */
     static String sessionSetup(Config c, Dialect d) {
-        if (!foreignKeysIgnored(c)) return null;
+        if (!foreignKeysIgnored(c) || d == Dialect.SQLSERVER) return null;   // SQL Server: refused by validate
         return d == Dialect.POSTGRES ? "SET session_replication_role = replica" : "SET SESSION foreign_key_checks = 0";
     }
 
@@ -242,6 +265,16 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                     may = rs.next() && rs.getBoolean(1);
                 }
             }
+        } else if (d == Dialect.SQLSERVER) {
+            // CREATE TABLE in the database, and ALTER on the schema the table goes into
+            int i = name.indexOf('.');
+            try (var ps = conn.prepareStatement("SELECT HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE'), "
+                    + "HAS_PERMS_BY_NAME(?, 'SCHEMA', 'ALTER')")) {
+                ps.setString(1, i < 0 ? d.defaultSchema(conn) : name.substring(0, i));
+                try (var rs = ps.executeQuery()) {
+                    may = rs.next() && rs.getInt(1) == 1 && rs.getInt(2) == 1;
+                }
+            }
         }
         return new ProbeResult.Check(what + " " + name, may, may ? "missing; created when the job is built"
                 : "missing, and the user may not create it");
@@ -256,7 +289,9 @@ public final class JdbcSinkPlugin implements SinkPlugin {
         try (var st = conn.createStatement()) {
             st.execute(create);
         } catch (SQLException e) {
-            boolean race = "23505".equals(e.getSQLState()) || "42P07".equals(e.getSQLState()) || e.getErrorCode() == 1050;
+            // SQL Server: 2714 "There is already an object named ..."
+            boolean race = "23505".equals(e.getSQLState()) || "42P07".equals(e.getSQLState()) || e.getErrorCode() == 1050
+                    || e.getErrorCode() == 2714;
             if (!race) throw e;
             if (!conn.getAutoCommit()) conn.rollback();
             try (var st = conn.createStatement()) {
@@ -424,7 +459,7 @@ public final class JdbcSinkPlugin implements SinkPlugin {
                 String type = d.ddlType(f.type());
                 if (type == null) throw new IllegalStateException(f.type() + " has no column type in " + d.name().toLowerCase());
                 try (var st = conn.createStatement()) {
-                    st.execute("ALTER TABLE " + d.table(tname) + " ADD COLUMN " + d.quote(name) + " " + type);
+                    st.execute(d.addColumn(d.table(tname), d.quote(name), type));
                 }
                 added.add(name);
             }

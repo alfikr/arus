@@ -130,6 +130,9 @@
                 <!-- optional dependencies of common libraries that have no reverse-domain package -->
                 <relocation><pattern>javassist.</pattern><shadedPattern>${arus.plugin.shaded}.javassist.</shadedPattern></relocation>
                 <relocation><pattern>waffle.</pattern><shadedPattern>${arus.plugin.shaded}.waffle.</shadedPattern></relocation>
+                <!-- the SQL Server JDBC driver -->
+                <relocation><pattern>mssql.</pattern><shadedPattern>${arus.plugin.shaded}.mssql.</shadedPattern></relocation>
+                <relocation><pattern>microsoft.</pattern><shadedPattern>${arus.plugin.shaded}.microsoft.</shadedPattern></relocation>
               </relocations>
               <transformers>
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>

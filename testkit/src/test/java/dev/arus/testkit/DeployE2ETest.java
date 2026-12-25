@@ -154,8 +154,9 @@ class DeployE2ETest {
 
         out = cli("status.log", "status", "--flink", FLINK);
         assertTrue(Pattern.compile("deploy@1\\s+\\w+\\s+RUNNING").matcher(out).find(), out);
-        // snapshot progress from the JobManager through the REST API; done, or one checkpoint short of it
-        assertTrue(Pattern.compile("\n  snapshot (100\\.0|99\\.9)% \\(\\d+/\\d+ chunks").matcher(out).find(), out);
+        // snapshot progress from the JobManager through the REST API; done, or one checkpoint short of it. A snapshot
+        // that ended before a checkpoint counted its chunks shows "(done)" without counts (SnapshotTracker)
+        assertTrue(Pattern.compile("\n  snapshot (100\\.0|99\\.9)% \\((\\d+/\\d+ chunks|done\\))").matcher(out).find(), out);
 
         // version 2 replaces version 1 from a savepoint while changes keep coming
         Thread load = new Thread(() -> {

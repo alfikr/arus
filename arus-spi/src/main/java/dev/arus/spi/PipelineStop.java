@@ -21,7 +21,13 @@ public class PipelineStop extends SuppressRestartsException {
         /** The source cannot continue without a gap, e.g. a replication slot that was invalidated. */
         SOURCE_LOST,
         /** A source table was truncated and the sink does not follow truncates ({@code on_truncate: fail}). */
-        TRUNCATED
+        TRUNCATED,
+        /**
+         * The target refuses a change for what it holds, e.g. a constraint or a column too narrow, also after the sink
+         * tried again. The changes stay in the last checkpoint: once the target or the pipeline is fixed, a restore
+         * writes them again.
+         */
+        REJECTED
     }
 
     private final Status status;

@@ -1,4 +1,4 @@
-package dev.arus.connector.cdc.postgres;
+package dev.arus.connector.cdc.common;
 
 import java.io.Serializable;
 import java.util.HashMap;
@@ -18,7 +18,7 @@ import org.apache.flink.metrics.MetricGroup;
  * The ETA is the remaining chunks at the rate this run has finished them; it is unknown until a second checkpoint
  * of the run has finished chunks.
  */
-final class SnapshotTracker implements Serializable {
+public final class SnapshotTracker implements Serializable {
     private static final long serialVersionUID = 1L;
 
     private final List<String> tables;
@@ -32,23 +32,23 @@ final class SnapshotTracker implements Serializable {
     /** First reading of this run; transient fields are 0 after deserialization, so 0 means none yet. */
     private transient long firstAt, firstFinished;
 
-    record View(SnapshotProgress progress, long etaSeconds) {}
+    public record View(SnapshotProgress progress, long etaSeconds) {}
 
-    SnapshotTracker(List<String> tables, Map<String, Long> estimates, int chunkSize) {
+    public SnapshotTracker(List<String> tables, Map<String, Long> estimates, int chunkSize) {
         this.tables = List.copyOf(tables);
         this.estimates = Map.copyOf(estimates);
         this.chunkSize = chunkSize;
     }
 
-    SnapshotTracker clock(LongSupplier millis) {
+    public SnapshotTracker clock(LongSupplier millis) {
         this.clock = millis;
         return this;
     }
 
-    View view() { return view; }
+    public View view() { return view; }
 
     /** Registers the gauges once per metric group: the coordinator may make a new enumerator on the same group. */
-    synchronized void bind(MetricGroup group) {
+    public synchronized void bind(MetricGroup group) {
         if (group == registeredOn) return;
         registeredOn = group;
         register(group, () -> view == null ? null : view.progress().percent(), () -> view == null ? 0 : view.progress().finished(),
@@ -78,7 +78,7 @@ final class SnapshotTracker implements Serializable {
     }
 
     /** The enumerator state of a completed checkpoint, or the restored one. */
-    synchronized void update(Object enumeratorState) {
+    public synchronized void update(Object enumeratorState) {
         SnapshotProgress p = SnapshotProgress.of(enumeratorState, tables, estimates, chunkSize);
         if (lastCounts == null) lastCounts = new HashMap<>();
         if (p.done()) {

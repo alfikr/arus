@@ -2,6 +2,8 @@ package dev.arus.connector.cdc.postgres;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import dev.arus.connector.cdc.common.ColumnTypes;
+import dev.arus.connector.cdc.common.RecordConverter;
 import dev.arus.spi.ArusRecord;
 import dev.arus.spi.LogicalType;
 import dev.arus.spi.LogicalType.Kind;
@@ -51,7 +53,8 @@ class RecordConverterTest {
     }
 
     static List<ArusRecord> convert(SchemaChange policy, SourceRecord e) throws Exception {
-        RecordConverter c = new RecordConverter(PORT, EnumSet.allOf(ArusRecord.Op.class), "test", policy, BUILD_LSN);
+        RecordConverter c = new RecordConverter(PORT, EnumSet.allOf(ArusRecord.Op.class), "test", policy,
+                new PostgresCdcPlugin.LsnPositions(), PostgresCdcPlugin.LsnPositions.format(BUILD_LSN));
         List<ArusRecord> out = new ArrayList<>();
         c.deserialize(e, new Collector<>() {
             @Override public void collect(ArusRecord r) { out.add(r); }

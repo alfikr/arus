@@ -1,4 +1,4 @@
-package dev.arus.connector.cdc.postgres;
+package dev.arus.connector.cdc.common;
 
 import dev.arus.spi.ArusRecord;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
@@ -24,54 +24,57 @@ import org.apache.flink.api.connector.source.SourceEvent;
  * The enumerator is wrapped too: with a {@link SnapshotTracker} it hands the tracker the state of each checkpoint
  * once that checkpoint completes, and the restored state, and closing it releases what the job left in the job
  * manager. Every call is passed on unchanged. Readers release theirs when Flink releases the job's classloader
- * ({@link JobRelease}).
+ * ({@link JobResources}). The reader hands on each snapshot chunk's rows at once ({@link WholeChunkReader}).
  */
-final class MeteredSource<S extends SourceSplit, E> implements Source<ArusRecord, S, E>, ResultTypeQueryable<ArusRecord> {
+public final class MeteredSource<S extends SourceSplit, E> implements Source<ArusRecord, S, E>, ResultTypeQueryable<ArusRecord> {
     private static final long serialVersionUID = 1L;
 
     private final Source<ArusRecord, S, E> source;
     private final RecordConverter converter;
     private final SnapshotTracker tracker;
+    private final JobResources resources;
 
-    private MeteredSource(Source<ArusRecord, S, E> source, RecordConverter converter, SnapshotTracker tracker) {
+    private MeteredSource(Source<ArusRecord, S, E> source, RecordConverter converter, SnapshotTracker tracker,
+                          JobResources resources) {
         this.source = source;
         this.converter = converter;
         this.tracker = tracker;
+        this.resources = resources;
     }
 
     /** @param tracker null without a snapshot */
-    static <S extends SourceSplit, E> MeteredSource<S, E> wrap(Source<ArusRecord, S, E> source, RecordConverter converter,
-                                                               SnapshotTracker tracker) {
-        return new MeteredSource<>(source, converter, tracker);
+    public static <S extends SourceSplit, E> MeteredSource<S, E> wrap(Source<ArusRecord, S, E> source, RecordConverter converter,
+                                                                      SnapshotTracker tracker, JobResources resources) {
+        return new MeteredSource<>(source, converter, tracker, resources);
     }
 
     @Override public Boundedness getBoundedness() { return source.getBoundedness(); }
 
     @Override
     public SourceReader<ArusRecord, S> createReader(SourceReaderContext context) throws Exception {
-        JobRelease.ensureDriver();
-        JobRelease.onRelease(context.getUserCodeClassLoader());
+        resources.ensureDriver();
+        context.getUserCodeClassLoader().registerReleaseHookIfAbsent(resources.hook(), resources::release);
         converter.open(context.metricGroup());
-        return source.createReader(context);
+        return new WholeChunkReader<>(source.createReader(context));
     }
 
     @Override
     public SplitEnumerator<S, E> createEnumerator(SplitEnumeratorContext<S> context) throws Exception {
-        JobRelease.ensureDriver();
+        resources.ensureDriver();
         return tracked(source.createEnumerator(context), context, null);
     }
 
     @Override
     public SplitEnumerator<S, E> restoreEnumerator(SplitEnumeratorContext<S> context, E checkpoint) throws Exception {
-        JobRelease.ensureDriver();
+        resources.ensureDriver();
         return tracked(source.restoreEnumerator(context, checkpoint), context, checkpoint);
     }
 
     private SplitEnumerator<S, E> tracked(SplitEnumerator<S, E> e, SplitEnumeratorContext<S> context, E restored) {
-        if (tracker == null) return new Tracked<>(e, null);
+        if (tracker == null) return new Tracked<>(e, null, resources);
         tracker.bind(context.metricGroup());
         if (restored != null) update(tracker, restored);
-        return new Tracked<>(e, tracker);
+        return new Tracked<>(e, tracker, resources);
     }
 
     /** Progress is for watching: it must not fail the source. */
@@ -90,11 +93,13 @@ final class MeteredSource<S extends SourceSplit, E> implements Source<ArusRecord
     static final class Tracked<S extends SourceSplit, E> implements SplitEnumerator<S, E> {
         private final SplitEnumerator<S, E> e;
         private final SnapshotTracker tracker;
+        private final JobResources resources;
         private final TreeMap<Long, E> pending = new TreeMap<>();
 
-        Tracked(SplitEnumerator<S, E> e, SnapshotTracker tracker) {
+        Tracked(SplitEnumerator<S, E> e, SnapshotTracker tracker, JobResources resources) {
             this.e = e;
             this.tracker = tracker;
+            this.resources = resources;
         }
 
         @Override public void start() { e.start(); }
@@ -136,13 +141,13 @@ final class MeteredSource<S extends SourceSplit, E> implements Source<ArusRecord
             }
         }
 
-        /** In the job manager the only sign that the job is over: what the job left there is released (JobRelease). */
+        /** In the job manager the only sign that the job is over: what the job left there is released. */
         @Override
         public void close() throws java.io.IOException {
             try {
                 e.close();
             } finally {
-                JobRelease.release();
+                resources.release();
             }
         }
     }

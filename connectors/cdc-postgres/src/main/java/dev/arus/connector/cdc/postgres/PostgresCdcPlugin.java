@@ -1,5 +1,9 @@
 package dev.arus.connector.cdc.postgres;
 
+import dev.arus.connector.cdc.common.MeteredSource;
+import dev.arus.connector.cdc.common.Positions;
+import dev.arus.connector.cdc.common.RecordConverter;
+import dev.arus.connector.cdc.common.SnapshotTracker;
 import dev.arus.spi.ArusRecord;
 import dev.arus.spi.Config;
 import dev.arus.spi.ConnectorContext;
@@ -227,7 +231,9 @@ public final class PostgresCdcPlugin implements SourcePlugin {
         // Flink CDC sees that a snapshot chunk is done only when a poll of the Debezium queue comes back empty, after
         // poll.interval.ms (500 ms by default): a pause that long after every chunk (roadmap M1.5 finding 19)
         dbz.setProperty("poll.interval.ms", "20");
-        RecordConverter converter = new RecordConverter(ctx.schema(), listen, ID, ctx.schemaChange(), currentLsn(c));
+        long built = currentLsn(c);
+        RecordConverter converter = new RecordConverter(ctx.schema(), listen, ID, ctx.schemaChange(), new LsnPositions(),
+                built < 0 ? null : LsnPositions.format(built));
         // what PostgresSourceBuilder does, with ReplayingDialect in place of PostgresDialect: no change is dropped by
         // the snapshot filter of the stream reader (defect M1.4 no. 1)
         PostgresSourceConfigFactory f = new PostgresSourceConfigFactory();
@@ -248,13 +254,13 @@ public final class PostgresCdcPlugin implements SourcePlugin {
         PostgresIncrementalSource<ArusRecord> source = new PostgresIncrementalSource<>(f, converter, new PostgresOffsetFactory(),
                 new ReplayingDialect(f.create(0)));
         SnapshotTracker tracker = ops.contains("snapshot") ? new SnapshotTracker(tables, rowEstimates(c), chunkSize) : null;
-        return MeteredSource.wrap(source, converter, tracker);
+        return MeteredSource.wrap(source, converter, tracker, new JobRelease.Resources());
     }
 
     /**
      * {@code pg_class.reltuples} per table: the planner's row estimate, kept by ANALYZE and autovacuum. -1 for a
      * table never analyzed, and for all tables when the catalog cannot be read; the snapshot percentage then counts
-     * only the chunks split so far ({@link SnapshotProgress}).
+     * only the chunks split so far ({@link dev.arus.connector.cdc.common.SnapshotProgress}).
      */
     static java.util.Map<String, Long> rowEstimates(Config c) {
         java.util.Map<String, Long> m = new java.util.LinkedHashMap<>();
@@ -270,6 +276,19 @@ public final class PostgresCdcPlugin implements SourcePlugin {
             for (String t : c.strings("tables")) m.putIfAbsent(t, -1L);
         }
         return m;
+    }
+
+    /** The event's LSN, the position of the change in the WAL, as 16 hex digits. */
+    static final class LsnPositions implements Positions {
+        private static final long serialVersionUID = 1L;
+
+        static String format(long lsn) { return String.format("%016X", lsn); }
+
+        @Override
+        public String of(org.apache.kafka.connect.data.Struct source) {
+            Long lsn = source.getInt64("lsn");
+            return lsn == null ? null : format(lsn);
+        }
     }
 
     /**

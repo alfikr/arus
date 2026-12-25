@@ -384,6 +384,61 @@ Temuan:
    - `LoadE2ETest` ukuran bawaan sempat gagal di suite yang sama, bukan karena perbaikan ini: sesudah temuan 19, 60.000 baris terbaca habis sebelum checkpoint pertama, sehingga kill di tengah snapshot tidak pernah terjadi dan uji menunggu sampai batas waktu. Kini bawaannya 200.000 baris dengan checkpoint 2 detik (kill jatuh di 65.000–73.000 baris, tiga run), dan uji langsung gagal dengan pesan jelas bila snapshot selesai sebelum kill.
    - Catatan: G1 baru meng-unload kelas saat metaspace mendekati ambangnya. Metrik `Status.JVM.Memory.Metaspace.Used` dari REST tetap naik dari job ke job meski tidak ada kebocoran; yang menentukan adalah jumlah classloader sesudah GC.
 
+21. **SQL Server sebagai source dan sink.** Plugin baru `arus.cdc-sqlserver` (Flink CDC `SqlServerIncrementalSource`, Debezium 1.9) dan dialek `SQLSERVER` di `arus.jdbc`. Kelas yang sama-sama dipakai kedua source CDC (`RecordConverter`, `MeteredSource`, `SnapshotTracker`, `SnapshotProgress`, `ColumnTypes`) dipindah ke modul `connectors/cdc-common`. Modul itu di-shade ke dalam setiap plugin di bawah prefix plugin masing-masing. Posisi event kini lewat antarmuka `Positions`: LSN WAL di PostgreSQL, serta `commit_lsn` + `change_lsn` + `event_serial_no` di SQL Server.
+   - Source:
+     - `probe` memeriksa CDC aktif di database, setiap tabel punya capture instance yang merekam semua kolomnya dan bisa dibaca user (gating role), Agent memindai log dalam 60 detik terakhir, serta retention job cleanup.
+     - Monitor `capture_lag` membaca `sys.dm_cdc_log_scan_sessions`. Sesi pindai kosong juga tercatat, jadi `seconds_since_scan` naik hanya bila Agent berhenti.
+     - `truncate` ditolak `validate`, karena SQL Server menolak `TRUNCATE TABLE` pada tabel yang di-capture.
+     - Koneksi terenkripsi secara bawaan, dan sertifikat diperiksa.
+   - Celah karena cleanup:
+     - Job cleanup menghapus change row dan `cdc.lsn_time_mapping` di bawah low watermark. Restore dengan posisi di bawah `MIN(start_lsn)` mapping itu, atau dengan mapping kosong, berhenti dengan `SOURCE_LOST` (`CheckingDialect`, sebelum stream split dibaca).
+     - Aturan ini konservatif. Batas bawah itu milik database, bukan milik tabel, jadi pipeline yang tabelnya sepi lebih lama dari retention bisa dihentikan walau tidak ada yang hilang.
+     - Defect filter snapshot milik PostgreSQL (temuan 2) tidak berlaku di sini, karena posisi SQL Server adalah LSN commit. Chunk yang setengah ter-commit tetap kena; diperbaiki di temuan 22.
+   - Sink:
+     - Upsert memakai `MERGE ... WITH (HOLDLOCK)`. `createIfAbsent`, `LIMIT`, `ADD COLUMN`, tipe biner, dan skema bawaan kini menjadi hook dialek.
+     - Panjang `nvarchar(n)` dihitung n/2 karakter, dan `varchar` hanya diterima dengan collation UTF-8 (n/4). `datetime` dibaca sebagai TIMESTAMP(2), karena presisinya 1/300 detik.
+     - `foreign_keys: ignore` ditolak, karena SQL Server tidak punya setelan per sesi untuk itu. `bulk_write: copy` hanya untuk PostgreSQL.
+     - Kode galat vendor dipetakan: 515, 547, 2601/2627, 2628/8152, 8115.
+   - Test kit: service `sqlserver` (SQL Server 2022 Developer, `--profile sqlserver`, port 55513, Agent menyala).
+   - `SqlServerE2ETest`, tiga uji, hijau:
+     - SQL Server → PostgreSQL: 20.000 order dan 40.000 item. Pipeline di-kill -9 sesudah checkpoint pertama, lalu di-restore sementara workload terus insert, update ganda dalam satu transaksi, dan delete. Hasilnya sama persis sesudah sekitar 1.150 transaksi, dengan `probe` dan `monitor` exit 0.
+     - PostgreSQL → SQL Server dengan `write_mode: ordered` dan `max_buffered_rows: 300` (spill), termasuk key yang dihapus lalu dimasukkan lagi dalam satu transaksi. `validate` menolak target yang memotong decimal, nvarchar, offset waktu, dan varchar non-UTF-8, serta `foreign_keys: ignore`.
+     - Restore sesudah cleanup dengan retention 1 menit berhenti dengan exit 4.
+   - Kolom baru di source SQL Server butuh capture instance baru. Dengan `schema_change: evolve`, pipeline berhenti dengan `SCHEMA_EVOLVED`, menambah kolom di tujuan, lalu melanjutkan (dijalankan di tutorial bagian 9.2).
+
+22. **Delete hilang bila checkpoint jatuh di tengah chunk snapshot.** Ditemukan saat regresi temuan 21. `ReplicationE2ETest` sekali gagal: target MySQL berisi 2 baris yang sudah dihapus di sumber, sedangkan target PostgreSQL dari sumber yang sama benar. Saat kill, target MySQL baru berisi 77 baris dari chunk pertama.
+   - Mekanisme (Flink CDC 3.4, dibaca dari kodenya):
+     1. `SourceReaderBase` memancarkan satu record per `pollNext`, dan checkpoint jatuh di antara panggilan itu. Baris chunk yang sudah dipancarkan ikut ter-commit di sink bersama checkpoint tersebut.
+     2. `IncrementalSourceReader.snapshotState` menyimpan chunk itu sebagai belum dibaca, karena high watermark-nya belum diproses. Sesudah restore, chunk dibaca ulang dengan watermark baru. Dengan `skipSnapshotBackfill`, HW = LW.
+     3. Baris yang dihapus di antara kedua pembacaan tidak ada di pembacaan kedua, dan delete-nya tidak diulang:
+        - PostgreSQL: stream mulai dari watermark chunk tertua (`HybridSplitAssigner.createStreamSplit`). Bila chunk yang dibaca ulang adalah chunk tertua, delete ada di bawah posisi awal stream.
+        - SQL Server: filter snapshot di stream reader juga membuang perubahan di bawah watermark chunk, untuk chunk mana pun.
+     4. Akibatnya baris itu tertinggal di target selamanya. Update tidak terpengaruh, karena pembacaan ulang membawa nilai barunya.
+   - Reproduksi yang pasti: `CdcEdgeCasesE2ETest.deleteAfterACheckpointInTheMiddleOfAChunk` dan varian SQL Server di `SqlServerE2ETest`.
+     - Satu chunk 150.000 baris, `max_buffered_rows: 500` supaya emisi berlangsung beberapa detik, dan checkpoint 1 detik.
+     - Pipeline di-kill begitu checkpoint pertama meng-commit baris. Sesudah itu baris yang sudah ada di target dihapus di sumber, sebagian lain di-update, lalu pipeline di-restore.
+     - Varian SQL Server menunggu Agent men-capture perubahan sebelum restore. Tanpa itu, watermark baru masih di bawah delete dan delete ikut terbaca.
+     - Tanpa perbaikan, kedua uji merah: PostgreSQL meng-commit 10.654 dari 150.000 baris dan 110 baris yang dihapus tertinggal; SQL Server meng-commit 28.738 baris dan tidak pernah konvergen.
+   - Perbaikan: `WholeChunkReader` di `cdc-common` membungkus reader kedua source.
+     - Baris snapshot ditahan sampai state reader menandai chunk asalnya selesai dibaca (`SnapshotSplit.isSnapshotReadFinished`), lalu semuanya dipancarkan dalam `pollNext` yang sama. Sejak titik itu checkpoint menyimpan chunk sebagai selesai, jadi chunk tidak pernah setengah ter-commit.
+     - Checkpoint sebelum titik itu menyimpan chunk sebagai belum dibaca, dan baris yang ditahan ikut hilang bersama task. Chunk dibaca ulang utuh sesudah restore.
+     - Bila sebuah checkpoint akan menyimpan chunk sebagai selesai sementara barisnya masih ditahan, checkpoint itu digagalkan. Ini jaring pengaman; dalam pemakaian normal tidak terjadi.
+     - Harganya: baris satu chunk dipegang dua kali (di fetcher Flink CDC dan di wrapper, paling banyak `chunk_size` baris per reader), dan sampai ke sink sedikit lebih lambat. Bentuk state tidak berubah, jadi checkpoint lama tetap bisa dipakai.
+   - Sesudah perbaikan, kedua uji hijau, dengan target berisi 150.000 dari 150.000 baris saat kill.
+
+23. **Retry: gangguan pendek yang berjauhan menghentikan job, dan galat data di-restart percuma.** Sebelumnya semua kegagalan diserahkan ke restart Flink `fixed-delay`, 5 kali dengan jeda 2 detik. Hitungan itu berlaku sepanjang umur job dan tidak pernah kembali ke nol, sehingga pipeline CDC yang jalan berminggu-minggu berhenti pada gangguan pendek kelima, misalnya failover database atau koneksi replikasi putus. Galat data yang pasti terulang (constraint, panjang kolom) juga me-restart seluruh job lima kali sebelum berakhir dengan exit code 1 yang tidak menyebut sebabnya. Satu deadlock di tujuan pun me-restore semua operator.
+   - Restart job kini `exponential-delay`: jeda 2 detik yang naik dua kali lipat sampai `restart-max-backoff` (bawaan 120 detik), paling banyak `restart-attempts` (bawaan 10) kegagalan beruntun. Job yang berjalan `restart-reset-after` (bawaan 600 detik) tanpa gagal memulai hitungannya dari nol. Ketiganya opsi `run` dan `deploy`, juga di `arus.properties`; `restart-attempts=0` mematikan restart.
+   - Committer JDBC menggolongkan galat (`SqlErrors.kind`):
+     - sementara (SQLState `08*`, `40001`, `40P01`, `55P03`, `57P0x`, `53300`, kode vendor deadlock/lock timeout/failover MySQL, SQL Server, dan Azure SQL): dicoba ulang di committer 5 kali dengan jeda 1 sampai 16 detik, lalu job di-restart;
+     - data (`22*`, `23*`, dan kode vendor yang setara): dicoba ulang 2 kali, lalu `PipelineStop` berstatus baru `REJECTED` (exit code 6) tanpa restart. Percobaan ulang menolong bila penolakan hanya soal urutan antar subtask sink;
+     - lainnya (kredensial, statement): restart seperti sebelumnya.
+   - Setiap percobaan adalah transaksi baru. Percobaan sesudah commit yang hasilnya tidak diketahui menemukan apa yang sudah dilakukan commit itu, lewat jalur yang sama dengan commit ulang sesudah restore (upsert idempoten, tanda committable `ordered`, batch spill yang sudah dihapus). Thread task menunggu selama percobaan, jadi checkpoint berikutnya tidak selesai sebelum committable tertulis. Setelah `REJECTED`, perubahan itu tetap ada di checkpoint terakhir, dan `run --restore latest` menulisnya lagi setelah tujuan diperbaiki.
+   - Pemantauan: `run` memancarkan event `arus.job.restarted` per restart (data: jumlah restart dan kelas galat akar; pesan lengkapnya hanya di stdout, karena pesan source dan database bisa mengutip nilai baris). `arus status` menampilkan jumlah restart dan galat terakhir, dan keluar dengan 10 bila job sedang `RESTARTING` atau gagal dalam `restart-reset-after` terakhir. Metrik baru `arus_sink_retries_total{reason}`.
+   - `RetryE2ETest`, tiga uji, hijau:
+     - `sourceOutagesFarApartDoNotEndThePipeline`: koneksi replikasi slot diputus lima kali (`pg_terminate_backend`), masing-masing sesudah job berjalan 15 detik, dengan `--restart-attempts 2 --restart-reset-after 10`. Job tetap jalan, lima event `arus.job.restarted` (galat `java.io.EOFException`), dan target konvergen. Dengan reset 100.000 detik (hitungan tidak pernah kembali ke nol, seperti `fixed-delay` lama) uji yang sama merah: kegagalan ketiga menghentikan job ("Recovery is suppressed").
+     - `sinkConnectionLossIsTriedAgainWithoutARestart`: koneksi sink diputus lima kali. Committer mencoba lagi (`SQLState 57P01 (server_shutdown); trying again in 1000 ms (1 of 5)`) dan berhasil di percobaan kedua, tanpa satu pun restart.
+     - `refusedChangeStopsWithRejectedAndARestoreWritesIt`: CHECK yang hanya ada di tujuan menolak perubahan. Sesudah 3 percobaan pipeline berhenti dengan exit code 6 dan `REJECTED: writing 2 changes failed: SQLState 23514 (check_violation), table public.refused, constraint short_v (3 tries)`, tanpa restart dan tanpa nilai di log. Setelah constraint dihapus, `run --restore latest` menulis kedua perubahan itu.
+
 ## Struktur repo
 
 ```
@@ -391,7 +446,7 @@ arus-spi/        kontrak plugin (Java)
 arus-runtime/    operator Flink milik engine (protect, onnx_infer, dispatch, merge)
 arus-compiler/   definisi pipeline → job graph
 arus-cli/        validate, run, deploy
-connectors/      cdc-postgres, jdbc, kafka, …
+connectors/      cdc-common, cdc-postgres, cdc-sqlserver, jdbc, kafka, …
 testkit/         uji end-to-end dan uji kesesuaian plugin
 spike/           kode spike, tidak dipakai engine
 ```

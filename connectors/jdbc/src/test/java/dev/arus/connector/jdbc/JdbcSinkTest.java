@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.sql.BatchUpdateException;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class JdbcSinkTest {
@@ -206,5 +207,50 @@ class JdbcSinkTest {
             assertNotNull(back, ddl);
             assertTrue(t.fitsInto(back), t + " → " + ddl + " → " + back);
         }
+    }
+
+    @Test
+    void sqlServerDialect() {
+        Dialect d = Dialect.SQLSERVER;
+        assertEquals(d, Dialect.of("jdbc:sqlserver://h:1433;databaseName=x"));
+        assertEquals("[a]]b]", d.quote("a]b"));
+        assertEquals("MERGE INTO [dbo].[t] WITH (HOLDLOCK) AS t USING (VALUES (?, ?)) AS s ([id], [name]) ON t.[id] = s.[id] "
+                        + "WHEN MATCHED THEN UPDATE SET t.[name] = s.[name] WHEN NOT MATCHED THEN INSERT ([id], [name]) "
+                        + "VALUES (s.[id], s.[name]);",
+                d.upsert(d.table("dbo.t"), List.of("id", "name"), List.of("?", "?"), List.of("id")));
+        // only key columns: nothing to update
+        assertFalse(d.upsert("[t]", List.of("id"), List.of("?"), List.of("id")).contains("WHEN MATCHED"));
+        assertEquals("IF OBJECT_ID(N'[arus_commits]', N'U') IS NULL CREATE TABLE [arus_commits] (x int)",
+                d.createIfAbsent("arus_commits", "x int"));
+        assertTrue(Spill.of(d, "arus_spill").select().endsWith("ORDER BY [seq] OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY"));
+        assertEquals("ALTER TABLE [t] ADD [c] int", d.addColumn("[t]", "[c]", "int"));
+
+        // lengths count what is certain: nvarchar(n) holds n UTF-16 units, varchar only with a UTF-8 collation
+        assertEquals(LogicalType.string(10), d.map("nvarchar", null, null, null, "sql_latin1_general_cp1_ci_as", 20));
+        assertEquals(LogicalType.of(Kind.STRING), d.map("nvarchar", null, null, null, "", -1));
+        assertNull(d.map("varchar", null, null, null, "sql_latin1_general_cp1_ci_as", 40));
+        assertEquals(LogicalType.string(10), d.map("varchar", null, null, null, "latin1_general_100_ci_as_sc_utf8", 40));
+        assertEquals(LogicalType.temporal(Kind.TIMESTAMP, 2), d.map("datetime", null, null, 3, "", null));
+        assertEquals(LogicalType.of(Kind.FLOAT), d.map("float", 24, null, null, "", null));
+        assertEquals(LogicalType.of(Kind.DOUBLE), d.map("float", 53, null, null, "", null));
+        assertEquals(LogicalType.decimal(19, 4), d.map("money", 19, 4, null, "", null));
+
+        for (LogicalType t : List.of(LogicalType.string(20), LogicalType.string(3000), LogicalType.of(Kind.STRING),
+                LogicalType.decimal(12, 2), LogicalType.temporal(Kind.TIMESTAMP_LTZ, 6), LogicalType.temporal(Kind.TIME, 3),
+                LogicalType.temporal(Kind.TIMESTAMP, 7), LogicalType.of(Kind.BIGINT), LogicalType.of(Kind.JSON),
+                LogicalType.of(Kind.BOOLEAN), LogicalType.of(Kind.BYTES), LogicalType.of(Kind.DOUBLE))) {
+            String ddl = d.ddlType(t);
+            String base = ddl.replaceAll("\\(.*", "");
+            boolean max = ddl.contains("(max)");
+            Integer p = ddl.contains("(") && !max ? Integer.valueOf(ddl.replaceAll(".*\\((\\d+).*", "$1")) : null;
+            Integer sc = ddl.contains(",") ? Integer.valueOf(ddl.replaceAll(".*, (\\d+)\\).*", "$1")) : null;
+            boolean temporal = Set.of("time", "datetime2", "datetimeoffset").contains(base);
+            LogicalType back = d.map(base, temporal ? null : base.equals("float") ? Integer.valueOf(53) : p, sc, temporal ? p : null, "",
+                    base.equals("nvarchar") ? (max ? -1 : p) : null);
+            assertNotNull(back, ddl);
+            assertTrue(t.fitsInto(back), t + " → " + ddl + " → " + back);
+        }
+        assertNull(d.ddlType(LogicalType.temporal(Kind.TIMESTAMP, 9)));
+        assertEquals("jdbc:sqlserver://h;user=a;password=***", Dialect.masked("jdbc:sqlserver://h;user=a;password=s3cret"));
     }
 }

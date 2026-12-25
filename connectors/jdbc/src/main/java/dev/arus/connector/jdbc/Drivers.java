@@ -40,6 +40,11 @@ final class Drivers {
         }
     }
 
+    /** Loaded on the first SQL Server URL only, like the MySQL driver. */
+    private static final class SqlServer {
+        static final Driver DRIVER = own(new com.microsoft.sqlserver.jdbc.SQLServerDriver());
+    }
+
     /**
      * Deregisters every JDBC driver of this plugin's classloader that is still in DriverManager (this plugin's own
      * are taken out when they load, but another library of the job, such as Calcite in arus-job.jar, may have put
@@ -74,8 +79,9 @@ final class Drivers {
     }
 
     static Connection connect(String url, Properties p) throws SQLException {
-        Driver d = url.startsWith("jdbc:postgresql:") ? POSTGRES : url.startsWith("jdbc:mysql:") ? MySql.DRIVER : null;
-        if (d == null) throw new SQLException("no driver for this URL (postgresql and mysql are supported)", "08001");
+        Driver d = url.startsWith("jdbc:postgresql:") ? POSTGRES : url.startsWith("jdbc:mysql:") ? MySql.DRIVER
+                : url.startsWith("jdbc:sqlserver:") ? SqlServer.DRIVER : null;
+        if (d == null) throw new SQLException("no driver for this URL (postgresql, mysql and sqlserver are supported)", "08001");
         Connection c = d.connect(url, p);
         if (c == null) throw new SQLException("the driver does not accept this URL", "08001");
         return c;

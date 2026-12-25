@@ -47,9 +47,33 @@
         <exclusion><groupId>ch.qos.reload4j</groupId><artifactId>*</artifactId></exclusion>
       </exclusions>
     </dependency>
+    <dependency><groupId>dev.arus</groupId><artifactId>arus-connector-cdc-common</artifactId></dependency>
     <!-- Flink CDC uses commons-lang3 and expects it from Flink; a plugin bundles its own -->
     <dependency><groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId></dependency>
     <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId></dependency>
     <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
   </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>arus-plugin</id>
+            <configuration>
+              <relocations combine.children="append">
+                <!-- shared with the other CDC plugins, so private to each like its other dependencies -->
+                <relocation>
+                  <pattern>dev.arus.connector.cdc.common.</pattern>
+                  <shadedPattern>${arus.plugin.shaded}.dev.arus.connector.cdc.common.</shadedPattern>
+                </relocation>
+              </relocations>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
 </project>

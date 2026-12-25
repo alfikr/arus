@@ -2,6 +2,7 @@ package dev.arus.connector.jdbc;
 
 import dev.arus.spi.ArusRecord;
 import dev.arus.spi.LogicalType;
+import dev.arus.spi.PipelineStop;
 import dev.arus.spi.RecordDecryptor;
 import dev.arus.spi.Secrets;
 import java.io.IOException;
@@ -53,6 +54,8 @@ final class JdbcCommitter implements Committer<Changes> {
     /** Rows written per source operation: snapshot, insert, update, delete (spec §5.8 "Pemantauan"). */
     private final Map<ArusRecord.Op, Counter> rows = new java.util.EnumMap<>(ArusRecord.Op.class);
     private final Map<String, Counter> rejected = new HashMap<>();
+    /** Tries again in the committer, by reason ({@code arus_sink_retries_total}). */
+    private final Map<String, Counter> retried = new HashMap<>();
     /** Replication lag of the last transaction: commit time minus the source commit time of its oldest change. */
     private volatile long lagMs = -1;
     private final Counter skipped;
@@ -100,9 +103,76 @@ final class JdbcCommitter implements Committer<Changes> {
     }
 
     @Override
-    public void commit(Collection<CommitRequest<Changes>> requests) throws IOException {
+    public void commit(Collection<CommitRequest<Changes>> requests) throws IOException, InterruptedException {
         for (CommitRequest<Changes> r : requests) {
-            apply(r.getCommittable());
+            applyRetrying(r.getCommittable());
+        }
+    }
+
+    /** Tries after a transient failure, before the job is failed over: waits 1, 2, 4, 8, 16 s (31 s in all). */
+    static final int TRANSIENT_RETRIES = 5;
+    /** Tries after the target refused data, before the pipeline stops with REJECTED: waits 1, 2 s. */
+    static final int DATA_RETRIES = 2;
+    /** First wait in millis; tests make it shorter. */
+    long retryBackoffMs = 1000;
+
+    /**
+     * {@link #apply} until it passes, retrying in this task what a moment can fix; each try is a new transaction, and
+     * a try after a commit whose outcome is unknown finds what the commit did (see {@link #apply}).
+     * <ul>
+     * <li>transient (connection, lock, deadlock, failover): {@value #TRANSIENT_RETRIES} more tries, then the job fails
+     *     over and Flink restarts it (its restarts start over once it runs long enough without failing);
+     * <li>data refused by the target: {@value #DATA_RETRIES} more tries (a UNIQUE value that another sink subtask
+     *     frees may pass the second time), then {@link PipelineStop.Status#REJECTED}: a restart would fail the same
+     *     way. The changes stay in the checkpoint for a restore once the target is fixed;
+     * <li>anything else: the job fails over at once, as before.
+     * </ul>
+     * The task thread waits meanwhile, so no later checkpoint completes before the committable is written.
+     */
+    void applyRetrying(Changes changes) throws IOException, InterruptedException {
+        retrying(() -> apply(changes), retryBackoffMs, (f, wait, attempt, allowed) -> {
+            retried.computeIfAbsent(f.reason, x -> metrics.addGroup("reason", x).counter("arus_sink_retries_total")).inc();
+            LOG.warn("{}; trying again in {} ms ({} of {})", f.getMessage(), wait, attempt, allowed);
+        });
+    }
+
+    interface Write { void run() throws IOException; }
+
+    interface OnRetry { void retrying(WriteFailed f, long waitMs, int attempt, int allowed); }
+
+    static void retrying(Write write, long backoffMs, OnRetry onRetry) throws IOException, InterruptedException {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                write.run();
+                return;
+            } catch (WriteFailed f) {
+                int allowed = switch (f.kind) {
+                    case TRANSIENT -> TRANSIENT_RETRIES;
+                    case DATA -> DATA_RETRIES;
+                    case OTHER -> 0;
+                };
+                if (attempt >= allowed) {
+                    if (f.kind == SqlErrors.Kind.DATA) throw new PipelineStop(PipelineStop.Status.REJECTED, null, f.getMessage()
+                            + (attempt > 0 ? " (" + (attempt + 1) + " tries)" : ""));
+                    throw f;
+                }
+                long wait = backoffMs << attempt;
+                onRetry.retrying(f, wait, attempt + 1, allowed);
+                Thread.sleep(wait);
+            }
+        }
+    }
+
+    /** A failed {@link #apply}, with what trying again may do. The message names no values. */
+    static final class WriteFailed extends IOException {
+        private static final long serialVersionUID = 1L;
+        final SqlErrors.Kind kind;
+        final String reason;
+
+        WriteFailed(String message, SqlErrors.Kind kind, String reason) {
+            super(message);
+            this.kind = kind;
+            this.reason = reason;
         }
     }
 
@@ -169,11 +239,14 @@ final class JdbcCommitter implements Committer<Changes> {
             }
         } catch (Exception e) {
             rollbackQuietly();
-            String reason = SqlErrors.reason(SqlErrors.root(e));
+            java.sql.SQLException root = SqlErrors.root(e);
+            String reason = SqlErrors.reason(root);
             rejected.computeIfAbsent(reason, x -> metrics.addGroup("reason", x).counter("arus_sink_rejected_total")).inc();
-            // The job fails over; the committable is restored with the checkpoint and committed again (spec §5.5).
+            // Retried by applyRetrying; else the job fails over, and the committable is restored with the checkpoint
+            // and committed again (spec §5.5).
             // Not chained to e: database messages quote row values, which may be decrypted fields (spec §5.10).
-            IOException io = new IOException("writing " + changes.size() + " changes failed: " + SqlErrors.describe(e));
+            IOException io = new WriteFailed("writing " + changes.size() + " changes failed: " + SqlErrors.describe(e),
+                    SqlErrors.kind(root), reason);
             io.setStackTrace(e.getStackTrace());
             throw io;
         }

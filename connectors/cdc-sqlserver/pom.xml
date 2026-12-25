@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>dev.arus</groupId>
+    <artifactId>arus-plugin-parent</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <relativePath>../../plugin-parent/pom.xml</relativePath>
+  </parent>
+  <artifactId>arus-connector-cdc-sqlserver</artifactId>
+  <name>Arus connector: cdc-sqlserver</name>
+  <description>SQL Server change data capture (CDC change tables) on Flink CDC.</description>
+
+  <properties>
+    <arus.plugin.id>arus.cdc-sqlserver</arus.plugin.id>
+    <arus.plugin.shaded>arus.shaded.arus_cdc_sqlserver</arus.plugin.shaded>
+  </properties>
+  <dependencies>
+    <!-- Flink CDC needs these Flink artifacts; the engine provides them like the Flink runtime does (lib/). -->
+    <dependency><groupId>org.apache.flink</groupId><artifactId>flink-connector-base</artifactId><scope>provided</scope></dependency>
+    <dependency><groupId>org.apache.flink</groupId><artifactId>flink-table-api-java</artifactId><scope>provided</scope></dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-connector-sqlserver-cdc</artifactId>
+      <exclusions>
+        <!-- Kafka Connect's REST server and tools: Debezium embedded does not use them -->
+        <exclusion><groupId>org.eclipse.jetty</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>org.glassfish.jersey.containers</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>org.glassfish.jersey.inject</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>org.glassfish.hk2</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>org.glassfish.hk2.external</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>com.fasterxml.jackson.jaxrs</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>com.fasterxml.jackson.module</groupId><artifactId>jackson-module-jaxb-annotations</artifactId></exclusion>
+        <exclusion><groupId>org.apache.kafka</groupId><artifactId>kafka-tools</artifactId></exclusion>
+        <exclusion><groupId>org.bitbucket.b_c</groupId><artifactId>jose4j</artifactId></exclusion>
+        <exclusion><groupId>org.reflections</groupId><artifactId>reflections</artifactId></exclusion>
+        <exclusion><groupId>org.apache.maven</groupId><artifactId>maven-artifact</artifactId></exclusion>
+        <exclusion><groupId>javax.ws.rs</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>javax.xml.bind</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>javax.activation</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>jakarta.ws.rs</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>jakarta.xml.bind</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>jakarta.activation</groupId><artifactId>*</artifactId></exclusion>
+        <exclusion><groupId>com.github.luben</groupId><artifactId>zstd-jni</artifactId></exclusion>
+        <exclusion><groupId>ch.qos.reload4j</groupId><artifactId>*</artifactId></exclusion>
+      </exclusions>
+    </dependency>
+    <dependency><groupId>dev.arus</groupId><artifactId>arus-connector-cdc-common</artifactId></dependency>
+    <!-- Flink CDC uses commons-lang3 and expects it from Flink; a plugin bundles its own -->
+    <dependency><groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId></dependency>
+    <dependency><groupId>com.microsoft.sqlserver</groupId><artifactId>mssql-jdbc</artifactId></dependency>
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>arus-plugin</id>
+            <configuration>
+              <relocations combine.children="append">
+                <!-- shared with the other CDC plugins, so private to each like its other dependencies -->
+                <relocation>
+                  <pattern>dev.arus.connector.cdc.common.</pattern>
+                  <shadedPattern>${arus.plugin.shaded}.dev.arus.connector.cdc.common.</shadedPattern>
+                </relocation>
+              </relocations>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>
