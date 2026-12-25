@@ -92,7 +92,8 @@ public final class PostgresCdcPlugin implements SourcePlugin {
     /**
      * Everything the source needs from the database (spec §5.7 {@code probe}): logical WAL, the REPLICATION
      * attribute, readable tables, the slot (free, or existing and usable), and the publication (existing with all
-     * tables, or creatable because the user owns them). {@code max_slot_wal_keep_size} unset is a warning: it is the
+     * tables, or creatable because the user owns them); of an existing slot also that its changes can be decoded
+     * ({@link #decoding}). {@code max_slot_wal_keep_size} unset is a warning: it is the
      * last guard against a stopped pipeline filling the database's disk (spec §5.6).
      */
     @Override
@@ -137,6 +138,8 @@ public final class PostgresCdcPlugin implements SourcePlugin {
                 checks.add(new ProbeResult.Check("tables", false, e.getMessage()));
             }
             checks.add(slot(conn, c));
+            ProbeResult.Check decoding = decoding(conn, c);
+            if (decoding != null) checks.add(decoding);
             String keep = one(st, "SHOW max_slot_wal_keep_size");
             checks.add(keep.equals("-1")
                     ? ProbeResult.Check.warn("max_slot_wal_keep_size", "-1 (unlimited): a stopped pipeline's slot can hold "
@@ -198,6 +201,59 @@ public final class PostgresCdcPlugin implements SourcePlugin {
             int free = Integer.parseInt(one(st, "SELECT current_setting('max_replication_slots')::int - count(*) FROM pg_replication_slots"));
             return new ProbeResult.Check("slot", free > 0, free > 0 ? name + " is created on first start (" + free + " free)"
                     : "no free replication slot (max_replication_slots)");
+        }
+    }
+
+    /** How long {@link #decoding} decodes before it gives up. */
+    static final int DECODING_TIMEOUT_S = 15;
+
+    /**
+     * Whether the changes of an existing slot can be decoded: its first change after the slot's position, peeked
+     * (the slot does not move) through pgoutput with the pipeline's publication. Null when there is no slot to check.
+     *
+     * pgoutput looks the publication up in the catalog as it was at each change's position. A slot made before its
+     * publication cannot decode a change committed in between, in any table of the database ("publication does not
+     * exist"), and every restart of the pipeline fails the same way. Debezium makes the publication before the slot,
+     * so this happens with a slot made by hand or by another tool, or a publication dropped and made again. A slot
+     * made before its publication with no change in between decodes fine, and so passes here.
+     */
+    static ProbeResult.Check decoding(Connection conn, Config c) throws java.sql.SQLException {
+        String slot = c.sub("slot").string("name"), pub = publicationName(c);
+        try (PreparedStatement ps = conn.prepareStatement("SELECT active FROM pg_replication_slots WHERE slot_name = ? "
+                + "AND plugin = 'pgoutput' AND database = current_database() AND wal_status IS DISTINCT FROM 'lost'")) {
+            ps.setString(1, slot);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                if (rs.getBoolean(1)) return new ProbeResult.Check("slot_decoding", true, slot + " is in use: not checked");
+            }
+        }
+        boolean auto = conn.getAutoCommit();
+        conn.setAutoCommit(false);
+        try (Statement st = conn.createStatement(); PreparedStatement peek = conn.prepareStatement(
+                "SELECT count(*) FROM pg_logical_slot_peek_binary_changes(?, NULL, 1, 'proto_version', '1', "
+                        + "'publication_names', ?)")) {
+            st.execute("SET LOCAL statement_timeout = '" + DECODING_TIMEOUT_S + "s'");
+            peek.setString(1, slot);
+            peek.setString(2, '"' + pub.replace("\"", "\"\"") + '"');
+            try (ResultSet rs = peek.executeQuery()) { rs.next(); }
+            return new ProbeResult.Check("slot_decoding", true, slot + " decodes with publication " + pub);
+        } catch (java.sql.SQLException e) {
+            String state = e.getSQLState() == null ? "" : e.getSQLState();
+            if (state.equals("42704") && String.valueOf(e.getMessage()).contains("publication"))
+                return new ProbeResult.Check("slot_decoding", false, slot + " cannot decode its changes: it was created "
+                        + "before publication " + pub + " existed, and a change committed in between needs the publication at its "
+                        + "position; every restart fails the same way. Drop the slot (SELECT pg_drop_replication_slot('"
+                        + slot + "')) and start without --restore: the pipeline creates it again and reads a new snapshot");
+            if (state.equals("57014"))
+                return ProbeResult.Check.warn("slot_decoding", "the first change of " + slot + " did not decode within "
+                        + DECODING_TIMEOUT_S + " s (a long backlog or a large transaction): not checked");
+            if (state.equals("55006"))   // the slot became active meanwhile
+                return new ProbeResult.Check("slot_decoding", true, slot + " is in use: not checked");
+            return ProbeResult.Check.warn("slot_decoding", "could not decode " + slot + ": SQLState " + state + " "
+                    + e.getMessage());
+        } finally {
+            conn.rollback();
+            conn.setAutoCommit(auto);
         }
     }
 

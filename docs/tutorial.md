@@ -190,6 +190,8 @@ OK    sink connection: PostgreSQL 16.14 (Debian 16.14-1.pgdg13+1)
 OK    sink spill table arus_spill: missing; created when the job is built
 ```
 
+Bila slot-nya sudah ada, misalnya dari run sebelumnya atau dibuat DBA, `probe` juga mencoba membaca perubahan pertamanya (`slot_decoding`) tanpa memajukan slot. Slot yang dibuat sebelum publication-nya tidak bisa membaca perubahan yang di-commit di antara keduanya, di tabel mana pun, dan setiap restart akan gagal dengan galat yang sama. Probe melaporkannya sebagai `FAIL`. Slot yang sedang dipakai pipeline yang berjalan tidak diperiksa.
+
 `probe` keluar dengan 1 bila ada check yang `FAIL` atau pipeline punya ERROR (plugin tidak terpasang, kunci salah ketik, tabel tujuan tidak ada). `WARN` tidak menggagalkannya.
 
 Di database sungguhan, inilah yang biasanya perlu disiapkan admin database:
@@ -842,6 +844,7 @@ Exit code CLI:
 | `... does not fit ... without losing information` | tipe tujuan lebih sempit | perlebar tipe tujuan, atau `schema_cast` |
 | `target table T does not exist` | Arus tidak membuat tabel tujuan | buat tabelnya |
 | `REJECTED: writing N changes failed: SQLState ... constraint X` | tujuan punya constraint atau kolom yang lebih sempit dari sumber | perbaiki tujuan, lalu `run --restore latest` |
+| `publication "arus_..." does not exist` di log, job terus restart; `FAIL source slot_decoding` di `probe` | slot dibuat sebelum publication-nya, dan ada perubahan yang di-commit di antara keduanya | hapus slot (`SELECT pg_drop_replication_slot('...')`), lalu `run` tanpa `--restore`: slot dibuat ulang dan snapshot dibaca dari awal |
 | `trying again in ... ms` di log | koneksi atau lock di tujuan bermasalah sesaat | tidak perlu apa-apa bila berhenti sendiri; kalau terus muncul, periksa database tujuan |
 | job cluster `RESTARTING`, `Secrets.resolve` di exception | secret tidak ada di task manager | lihat bagian 11 |
 | `Cannot find checkpoint or savepoint file/directory` saat deploy | path restore hanya ada di mesin lokal | taruh di storage yang terlihat oleh cluster |

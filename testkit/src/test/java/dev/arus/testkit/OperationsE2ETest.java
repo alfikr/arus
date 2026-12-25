@@ -112,6 +112,37 @@ class OperationsE2ETest {
 
     // ------------------------------------------------------------------ probe and slot monitor
 
+    /**
+     * A slot made before its publication cannot decode a change committed in between (pgoutput looks the publication
+     * up as of each change), and every restart would fail the same way: probe says so before the pipeline starts.
+     */
+    @Test
+    void probeFailsForASlotMadeBeforeItsPublication() throws Exception {
+        String slot = "arus_ops_early", pub = "arus_" + slot;
+        sql("ops_src", "CREATE TABLE public.early (id bigint PRIMARY KEY, v text)");
+        sql("ops_dst", "CREATE TABLE public.early (id bigint PRIMARY KEY, v text)");
+        Path f = pipeline("early", "public.early", slot, "", "", "  table_mapping: { public.early: public.early }");
+        try {
+            sql("ops_src", "SELECT pg_create_logical_replication_slot('" + slot + "', 'pgoutput')",
+                    "INSERT INTO early VALUES (1, 'a')", "CREATE PUBLICATION " + pub + " FOR TABLE public.early",
+                    "INSERT INTO early VALUES (2, 'b')");
+            String probe = run(work.resolve("probe-early.log"), "probe", f.toString());
+            assertTrue(probe.startsWith("1\n") && probe.contains("FAIL  source slot_decoding: " + slot + " cannot decode its "
+                    + "changes: it was created before publication " + pub + " existed"), probe);
+            assertTrue(probe.contains("OK    source slot: " + slot + " exists"), probe);
+
+            // made again after the publication: the same changes decode
+            sql("ops_src", "SELECT pg_drop_replication_slot('" + slot + "')",
+                    "SELECT pg_create_logical_replication_slot('" + slot + "', 'pgoutput')", "INSERT INTO early VALUES (3, 'c')");
+            String ok = run(work.resolve("probe-early-ok.log"), "probe", f.toString());
+            assertTrue(ok.startsWith("0\n") && ok.contains("OK    source slot_decoding: " + slot + " decodes with publication "
+                    + pub), ok);
+        } finally {
+            sql("ops_src", "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '" + slot + "'",
+                    "DROP PUBLICATION IF EXISTS " + pub);
+        }
+    }
+
     @Test
     void probeAndSlotMonitor() throws Exception {
         sql("ops_src", "CREATE TABLE public.accounts (id bigint PRIMARY KEY, owner varchar(40) NOT NULL)",
