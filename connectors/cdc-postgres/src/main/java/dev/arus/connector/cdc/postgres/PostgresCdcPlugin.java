@@ -239,7 +239,7 @@ public final class PostgresCdcPlugin implements SourcePlugin {
             return new ProbeResult.Check("slot_decoding", true, slot + " decodes with publication " + pub);
         } catch (java.sql.SQLException e) {
             String state = e.getSQLState() == null ? "" : e.getSQLState();
-            if (state.equals("42704") && String.valueOf(e.getMessage()).contains("publication"))
+            if (new PublicationFailures(slot, pub).missingPublication(e))   // by state and name, in any lc_messages
                 return new ProbeResult.Check("slot_decoding", false, slot + " cannot decode its changes: it was created "
                         + "before publication " + pub + " existed, and a change committed in between needs the publication at its "
                         + "position; every restart fails the same way. Drop the slot (SELECT pg_drop_replication_slot('"

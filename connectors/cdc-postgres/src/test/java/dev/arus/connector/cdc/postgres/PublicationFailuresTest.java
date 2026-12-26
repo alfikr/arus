@@ -28,6 +28,22 @@ class PublicationFailuresTest {
         assertNotNull(failures.stop(new RuntimeException("org.postgresql.util.PSQLException: " + SERVER)));
     }
 
+    /** {@code lc_messages = 'de_DE'}: the words are translated, the state and the name are not. */
+    @Test
+    void aTranslatedServerMessageCountsByItsState() {
+        String de = "FEHLER: Publikation »arus_s1« existiert nicht\n  Kontext: Slot »s1«, Ausgabe-Plugin »pgoutput«, "
+                + "im Callback change";
+        assertNotNull(failures.stop(new RuntimeException("streaming failed", new SQLException(de, "42704"))));
+        // a wrapper that kept only the translated message cannot be told apart: restarted as before
+        assertNull(failures.stop(new RuntimeException(de)));
+    }
+
+    @Test
+    void anotherPublicationOrObjectIsRestartedAsBefore() {
+        assertNull(failures.stop(new SQLException("ERROR: publication \"other\" does not exist", "42704")));
+        assertNull(failures.stop(new SQLException("ERROR: type \"x\" does not exist", "42704")));
+    }
+
     @Test
     void otherFailuresAreRestartedAsBefore() {
         assertNull(failures.stop(new SQLException("connection refused", "08001")));

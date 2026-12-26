@@ -24,10 +24,15 @@ record PublicationFailures(String slot, String publication) implements SourceFai
         return null;
     }
 
-    /** The server's error, or a wrapper that kept only its message. */
-    static boolean missingPublication(Throwable t) {
+    /**
+     * The server's error: SQLState 42704 (undefined object) naming the publication. The message is not read for its
+     * words, which follow the server's {@code lc_messages}; the publication's name is never translated. A wrapper
+     * that kept only the message counts too, in English only.
+     */
+    boolean missingPublication(Throwable t) {
         String m = t.getMessage();
-        if (m == null || !m.contains("publication \"") || !m.contains("does not exist")) return false;
-        return !(t instanceof SQLException s) || "42704".equals(s.getSQLState());
+        if (m == null || !m.contains(publication)) return false;
+        if (t instanceof SQLException s) return "42704".equals(s.getSQLState());
+        return m.contains("publication \"" + publication + "\"") && m.contains("does not exist");
     }
 }
