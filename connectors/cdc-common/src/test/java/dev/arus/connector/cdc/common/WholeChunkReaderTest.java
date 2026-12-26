@@ -162,4 +162,18 @@ class WholeChunkReaderTest {
         r.pollNext(out);
         assertEquals(List.of(1L), out.rows);
     }
+
+    @Test
+    void aFailureTheSourceNamesStopsThePipelineAndOthersPassUnchanged() throws Exception {
+        Scripted s = new Scripted();
+        RuntimeException fetcher = new RuntimeException("One or more fetchers have encountered exception",
+                new IllegalStateException("decoding failed"));
+        s.steps.add(() -> { throw fetcher; });
+        s.steps.add(() -> { throw new RuntimeException("other"); });
+        dev.arus.spi.PipelineStop lost = new dev.arus.spi.PipelineStop(dev.arus.spi.PipelineStop.Status.SOURCE_LOST, null, "gone");
+        WholeChunkReader<SourceSplitBase> r = new WholeChunkReader<>(s, f -> f == fetcher ? lost : null);
+        Out out = new Out();
+        assertSame(lost, assertThrows(dev.arus.spi.PipelineStop.class, () -> r.pollNext(out)));
+        assertEquals("other", assertThrows(RuntimeException.class, () -> r.pollNext(out)).getMessage());
+    }
 }

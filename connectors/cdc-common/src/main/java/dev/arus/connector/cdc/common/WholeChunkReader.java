@@ -32,8 +32,12 @@ import org.apache.flink.core.io.InputStatus;
  *
  * Costs: a chunk's rows are held twice, once in Flink CDC's fetcher and once here (at most {@code chunk_size} rows
  * per reader), and they reach the sink a little later. The state is the source's own, so checkpoints are unchanged.
+ *
+ * A failure of the source's fetchers comes out of {@link #pollNext}; one that {@link SourceFailures} names a
+ * {@link dev.arus.spi.PipelineStop} is thrown as that stop, which Flink does not restart.
  */
 final class WholeChunkReader<S extends SourceSplit> implements SourceReader<ArusRecord, S> {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(WholeChunkReader.class);
     private final SourceReader<ArusRecord, S> reader;
     private final List<Held> held = new ArrayList<>();
     /** Chunks not read yet when the first held row came; a row is from the first of them to count as read. */
@@ -41,10 +45,16 @@ final class WholeChunkReader<S extends SourceSplit> implements SourceReader<Arus
     private final Set<String> releaseAfterFlush = new HashSet<>();
     private final Holding output = new Holding();
     private int collected;
+    private final SourceFailures failures;
 
     private record Held(SourceOutput<ArusRecord> to, ArusRecord record, long timestamp, boolean timed) {}
 
-    WholeChunkReader(SourceReader<ArusRecord, S> reader) { this.reader = reader; }
+    WholeChunkReader(SourceReader<ArusRecord, S> reader) { this(reader, SourceFailures.NONE); }
+
+    WholeChunkReader(SourceReader<ArusRecord, S> reader, SourceFailures failures) {
+        this.reader = reader;
+        this.failures = failures;
+    }
 
     @Override public void start() { reader.start(); }
 
@@ -52,7 +62,16 @@ final class WholeChunkReader<S extends SourceSplit> implements SourceReader<Arus
     public InputStatus pollNext(ReaderOutput<ArusRecord> out) throws Exception {
         output.target = out;
         collected = 0;
-        InputStatus status = reader.pollNext(output);
+        InputStatus status;
+        try {
+            status = reader.pollNext(output);
+        } catch (Exception e) {
+            dev.arus.spi.PipelineStop stop = failures.stop(e);
+            if (stop == null) throw e;
+            // logged here, not attached: the client could not load the driver's exception classes to read the stop
+            LOG.error("source failure stops the pipeline: {}", stop.getMessage(), e);
+            throw stop;
+        }
         // only a call that handed on no row can have handled the chunk's high watermark; ask the state then
         if (!held.isEmpty() && (collected == 0 || status != InputStatus.MORE_AVAILABLE) && chunkRead()) flush();
         if (!held.isEmpty() && status == InputStatus.END_OF_INPUT)

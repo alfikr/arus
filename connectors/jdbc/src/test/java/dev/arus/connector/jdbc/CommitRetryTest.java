@@ -86,7 +86,7 @@ class CommitRetryTest {
         Script s = new Script(kinds);
         PipelineStop stop = assertThrows(PipelineStop.class, () -> JdbcCommitter.retrying(s, 0, (x, w, a, n) -> {}));
         assertSame(PipelineStop.Status.REJECTED, stop.status());
-        assertTrue(stop.getMessage().startsWith("REJECTED: writing 1 changes failed: DATA (3 tries)"), stop.getMessage());
+        assertTrue(stop.getMessage().startsWith("REJECTED: writing 1 changes failed: DATA (6 tries)"), stop.getMessage());
         assertEquals(JdbcCommitter.DATA_RETRIES + 1, s.runs);
     }
 
@@ -95,6 +95,34 @@ class CommitRetryTest {
         Script s = new Script(Kind.DATA);
         JdbcCommitter.retrying(s, 0, (x, w, a, n) -> {});
         assertEquals(2, s.runs);
+    }
+
+    @Test
+    void onlyTheFailureThatEndsTheTriesIsCounted() throws Exception {
+        List<Kind> given = new ArrayList<>();
+        JdbcCommitter.retrying(new Script(Kind.TRANSIENT, Kind.TRANSIENT), 0, (x, w, a, n) -> {}, f -> given.add(f.kind));
+        assertEquals(List.of(), given);
+        assertThrows(WriteFailed.class, () -> JdbcCommitter.retrying(new Script(Kind.OTHER), 0, (x, w, a, n) -> {},
+                f -> given.add(f.kind)));
+        Kind[] data = new Kind[JdbcCommitter.DATA_RETRIES + 1];
+        java.util.Arrays.fill(data, Kind.DATA);
+        assertThrows(PipelineStop.class, () -> JdbcCommitter.retrying(new Script(data), 0, (x, w, a, n) -> {},
+                f -> given.add(f.kind)));
+        assertEquals(List.of(Kind.OTHER, Kind.DATA), given);
+    }
+
+    @Test
+    void aMissingDriverIsNotTransientAndSaysWhy() {
+        java.sql.SQLException e = assertThrows(java.sql.SQLException.class,
+                () -> Drivers.connect("jdbc:oracle:thin:@db:1521/x", new java.util.Properties()));
+        assertEquals(Kind.OTHER, SqlErrors.kind(e));
+        assertTrue(SqlErrors.describe(e).contains("no driver for this URL"), SqlErrors.describe(e));
+    }
+
+    @Test
+    void aStatementThatCannotBePreparedKeepsItsSqlState() {
+        java.sql.SQLException lost = new java.sql.SQLException("connection reset", "08S01");
+        assertEquals(Kind.TRANSIENT, SqlErrors.kind(SqlErrors.root(new IllegalStateException(SqlErrors.describe(lost), lost))));
     }
 
     @Test

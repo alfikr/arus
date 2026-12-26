@@ -112,6 +112,68 @@ class OperationsE2ETest {
 
     // ------------------------------------------------------------------ probe and slot monitor
 
+    /**
+     * A slot made before its publication cannot decode a change committed in between (pgoutput looks the publication
+     * up as of each change), and every restart would fail the same way: probe says so before the pipeline starts.
+     */
+    @Test
+    void probeFailsForASlotMadeBeforeItsPublication() throws Exception {
+        String slot = "arus_ops_early", pub = "arus_" + slot;
+        sql("ops_src", "CREATE TABLE public.early (id bigint PRIMARY KEY, v text)");
+        sql("ops_dst", "CREATE TABLE public.early (id bigint PRIMARY KEY, v text)");
+        Path f = pipeline("early", "public.early", slot, "", "", "  table_mapping: { public.early: public.early }");
+        try {
+            sql("ops_src", "SELECT pg_create_logical_replication_slot('" + slot + "', 'pgoutput')",
+                    "INSERT INTO early VALUES (1, 'a')", "CREATE PUBLICATION " + pub + " FOR TABLE public.early",
+                    "INSERT INTO early VALUES (2, 'b')");
+            String probe = run(work.resolve("probe-early.log"), "probe", f.toString());
+            assertTrue(probe.startsWith("1\n") && probe.contains("FAIL  source slot_decoding: " + slot + " cannot decode its "
+                    + "changes: it was created before publication " + pub + " existed"), probe);
+            assertTrue(probe.contains("OK    source slot: " + slot + " exists"), probe);
+
+            // made again after the publication: the same changes decode
+            sql("ops_src", "SELECT pg_drop_replication_slot('" + slot + "')",
+                    "SELECT pg_create_logical_replication_slot('" + slot + "', 'pgoutput')", "INSERT INTO early VALUES (3, 'c')");
+            String ok = run(work.resolve("probe-early-ok.log"), "probe", f.toString());
+            assertTrue(ok.startsWith("0\n") && ok.contains("OK    source slot_decoding: " + slot + " decodes with publication "
+                    + pub), ok);
+        } finally {
+            sql("ops_src", "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '" + slot + "'",
+                    "DROP PUBLICATION IF EXISTS " + pub);
+        }
+    }
+
+    /**
+     * The same while the pipeline runs: the publication dropped and created again with a change in between. pgoutput
+     * cannot decode that change, and a restart would fail at it again: the pipeline stops with SOURCE_LOST (exit
+     * code 4) and the job is not restarted.
+     */
+    @Test
+    void aPublicationMadeAgainWhileRunningStopsWithSourceLost() throws Exception {
+        String slot = "arus_ops_repub", pub = "arus_" + slot;
+        sql("ops_src", "CREATE TABLE public.repub (id bigint PRIMARY KEY, v text)", "INSERT INTO repub VALUES (1, 'a')");
+        sql("ops_dst", "CREATE TABLE public.repub (id bigint PRIMARY KEY, v text)");
+        Path f = pipeline("repub", "public.repub", slot, "", "", "  table_mapping: { public.repub: public.repub }");
+        Path log = work.resolve("repub.log");
+        Process p = arus(log, "run", f.toString(), "--checkpoints", work.resolve("chk-repub").toString());
+        try {
+            sql("ops_src", "INSERT INTO repub VALUES (2, 'b')");
+            waitFor(() -> { try (Connection c = pg("ops_dst")) { return count(c, "public.repub") == 2; } }, Duration.ofSeconds(90), "snapshot and a change", log);
+            sql("ops_src", "DROP PUBLICATION " + pub, "INSERT INTO repub VALUES (3, 'c')",
+                    "CREATE PUBLICATION " + pub + " FOR TABLE public.repub", "INSERT INTO repub VALUES (4, 'd')");
+            assertTrue(p.waitFor(120, TimeUnit.SECONDS), "the pipeline did not stop\n" + Files.readString(log));
+            String out = Files.readString(log);
+            assertEquals(4, p.exitValue(), out);
+            assertTrue(out.contains("pipeline stopped: SOURCE_LOST: slot " + slot + " cannot decode its changes: publication "
+                    + pub + " did not exist"), out);
+            assertFalse(out.contains("to RESTARTING"), "the job restarted\n" + out);
+        } finally {
+            p.destroyForcibly().waitFor();
+            sql("ops_src", "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '" + slot
+                    + "' AND NOT active");
+        }
+    }
+
     @Test
     void probeAndSlotMonitor() throws Exception {
         sql("ops_src", "CREATE TABLE public.accounts (id bigint PRIMARY KEY, owner varchar(40) NOT NULL)",

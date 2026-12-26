@@ -7,8 +7,8 @@ import java.sql.SQLException;
  * Describes a failed write without the values involved. Database messages often quote the row ("Failing row
  * contains (...)", "Duplicate entry '...'"), and in the committer that row may hold fields decrypted for this sink
  * (spec §5.10). So only the SQLState, a reason name, and the column, table or constraint as the driver reports them
- * structurally are kept. Message text is kept only for classes that are about the connection, credentials or
- * the statement itself, never about data.
+ * structurally are kept. Message text is kept only for classes that are about the connection, credentials, an
+ * unsupported feature or the statement itself, never about data.
  */
 final class SqlErrors {
     private SqlErrors() {}
@@ -119,7 +119,8 @@ final class SqlErrors {
             if (m.getColumn() != null) b.append(", column ").append(m.getColumn());
             if (m.getConstraint() != null) b.append(", constraint ").append(m.getConstraint());
         }
-        if (state.startsWith("08") || state.startsWith("28") || state.startsWith("3D") || state.startsWith("42"))
+        if (state.startsWith("08") || state.startsWith("0A") || state.startsWith("28") || state.startsWith("3D")
+                || state.startsWith("42"))
             b.append(": ").append(s.getMessage());
         return b.toString();
     }

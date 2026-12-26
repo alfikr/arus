@@ -76,6 +76,13 @@ class DeployE2ETest {
         }
     }
 
+    static String get(String url) throws Exception {
+        HttpResponse<String> r = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(10)).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, r.statusCode(), url + ": " + r.body());
+        return r.body();
+    }
+
     static Path pipeline(int version, int sinkParallelism) throws Exception {
         String yaml = """
                 pipeline: deploy@%d
@@ -154,6 +161,11 @@ class DeployE2ETest {
 
         out = cli("status.log", "status", "--flink", FLINK);
         assertTrue(Pattern.compile("deploy@1\\s+\\w+\\s+RUNNING").matcher(out).find(), out);
+        // status judges a job's restarts by the restart-reset-after it was deployed with, kept as a job parameter
+        Matcher id = Pattern.compile("deploy@1\\s+(\\w+)\\s+RUNNING").matcher(out);
+        assertTrue(id.find(), out);
+        String config = get(FLINK + "/jobs/" + id.group(1) + "/config");
+        assertTrue(config.contains("\"arus.restart-reset-after\":\"600\""), config);
         // snapshot progress from the JobManager through the REST API; done, or one checkpoint short of it. A snapshot
         // that ended before a checkpoint counted its chunks shows "(done)" without counts (SnapshotTracker)
         assertTrue(Pattern.compile("\n  snapshot (100\\.0|99\\.9)% \\((\\d+/\\d+ chunks|done\\))").matcher(out).find(), out);

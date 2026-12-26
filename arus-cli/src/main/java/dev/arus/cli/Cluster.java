@@ -196,10 +196,13 @@ final class Cluster {
 
             Configuration conf = new Configuration(rest);
             conf.setString("execution.target", "remote");
-            Main.jobConfig(conf, def, checkpoints, Main.Restarts.of(args));
+            Main.Restarts restarts = Main.Restarts.of(args);
+            Main.jobConfig(conf, def, checkpoints, restarts);
             conf.setString("execution.checkpointing.savepoint-dir", savepoints);
             // the REST stop reads savepoint-dir from the cluster's configuration, not the job's; arus stop finds it here
-            conf.set(PipelineOptions.GLOBAL_JOB_PARAMETERS, java.util.Map.of(SAVEPOINTS, savepoints));
+            // arus status judges the job's failures by the reset it was deployed with
+            conf.set(PipelineOptions.GLOBAL_JOB_PARAMETERS, java.util.Map.of(SAVEPOINTS, savepoints,
+                    RESET_AFTER, String.valueOf(restarts.resetAfterSeconds())));
             if (restore != null) conf.setString("execution.state-recovery.path", restore);
             if (List.of(args).contains("--allow-non-restored-state"))
                 conf.setString("execution.state-recovery.ignore-unclaimed-state", "true");
@@ -267,24 +270,33 @@ final class Cluster {
     /** Global job parameter with the savepoint directory a job was deployed with. */
     static final String SAVEPOINTS = "arus.savepoints";
 
+    /** Global job parameter with the {@code restart-reset-after} seconds a job was deployed with. */
+    static final String RESET_AFTER = "arus.restart-reset-after";
+
     /** The savepoint directory of a job deployed by arus, or null (the cluster's default) for any other job. */
     static String savepointsOf(RestClusterClient<?> client, JobID id) throws Exception {
+        return userConfig(client, id, SAVEPOINTS);
+    }
+
+    /** A global job parameter of a job, or null. */
+    static String userConfig(RestClusterClient<?> client, JobID id, String key) throws Exception {
         var res = java.net.http.HttpClient.newHttpClient().send(
                 java.net.http.HttpRequest.newBuilder(URI.create(client.getWebInterfaceURL() + "/jobs/" + id + "/config"))
                         .timeout(Duration.ofSeconds(30)).build(),
                 java.net.http.HttpResponse.BodyHandlers.ofString());
         if (res.statusCode() != 200) throw new java.io.IOException("GET /jobs/" + id + "/config: HTTP " + res.statusCode());
         var dir = new com.fasterxml.jackson.databind.ObjectMapper().readTree(res.body())
-                .path("execution-config").path("user-config").path(SAVEPOINTS);
+                .path("execution-config").path("user-config").path(key);
         return dir.isTextual() ? dir.asText() : null;
     }
 
     /**
      * The cluster's jobs, newest first, with snapshot progress and restarts. Ends with 10 (WARN) when a job is
-     * restarting, or failed within {@code --restart-reset-after}: its restarts count towards the job's end.
+     * restarting, or failed within the {@code restart-reset-after} it was deployed with (for a job deployed otherwise,
+     * the one of this command): its restarts count towards the job's end.
      */
     static int status(String[] args) throws Exception {
-        long resetAfter = Main.Restarts.of(args).resetAfterSeconds() * 1000;
+        long defaultResetAfter = Main.Restarts.of(args).resetAfterSeconds();
         int code = 0;
         try (RestClusterClient<StandaloneClusterId> client = client(rest(args))) {
             Collection<JobStatusMessage> jobs = client.listJobs().get(30, TimeUnit.SECONDS);
@@ -297,6 +309,8 @@ final class Cluster {
                 try {
                     RestartWatch.Restarts r = RestartWatch.read(client.getWebInterfaceURL(), j.getJobId().toString());
                     if (r.count() > 0) {
+                        String own = userConfig(client, j.getJobId(), RESET_AFTER);
+                        long resetAfter = (own != null && own.matches("\\d{1,12}") ? Long.parseLong(own) : defaultResetAfter) * 1000;
                         boolean recent = System.currentTimeMillis() - r.lastFailure() < resetAfter;
                         if (recent) code = Main.MONITOR_WARN;
                         System.out.println("  " + (recent ? "WARN " : "") + "restarts " + r.count() + (r.lastFailure() == 0 ? ""
